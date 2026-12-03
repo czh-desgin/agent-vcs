@@ -46,7 +46,7 @@ def normalize_path(res: str) -> str:
     return norm
 
 
-def _get_worktree_roots() -> list[Path]:
+def get_worktree_roots() -> list[Path]:
     """获取当前仓库所有工作区根路径（按目录深度降序，优先匹配具体 worktree 隔间）"""
     res = subprocess.run(
         ["git", "worktree", "list", "--porcelain"],
@@ -160,7 +160,7 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
         return False
 
     try:
-        roots = _get_worktree_roots()
+        roots = get_worktree_roots()
         resources = list(
             dict.fromkeys(resolve_resource_path(r, roots) for r in raw_resources)
         )

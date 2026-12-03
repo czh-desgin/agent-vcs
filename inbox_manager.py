@@ -53,7 +53,7 @@ def get_conn() -> sqlite3.Connection:
 
 
 def _normalize_resources(raw_resources: list[str]) -> list[str]:
-    roots = lock_manager._get_worktree_roots()
+    roots = lock_manager.get_worktree_roots()
     return list(
         dict.fromkeys(lock_manager.resolve_resource_path(r, roots) for r in raw_resources)
     )
@@ -95,6 +95,8 @@ def watch(agent_id: str, raw_resources: list[str]) -> bool:
 
 def unwatch(agent_id: str, raw_resources: list[str] | None = None, remove_all: bool = False) -> bool:
     """取消关注指定文件，或使用 --all 清空该 Agent 的全部关注"""
+    if not lock_manager.validate_agent_id(agent_id):
+        return False
     if not remove_all and not raw_resources:
         print("[错误] 请指定要取消关注的文件路径，或使用 --all 清空全部关注。")
         return False
@@ -129,8 +131,27 @@ def unwatch(agent_id: str, raw_resources: list[str] | None = None, remove_all: b
         conn.close()
 
 
+def clear_watchers(agent_id: str) -> int:
+    """清空指定 Agent 的全部关注记录（供 abort/finish 收尾调用，返回删除条数）"""
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("DELETE FROM watchers WHERE agent_id = ?", (agent_id,))
+        conn.execute("COMMIT")
+        return cur.rowcount
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def list_watchers(agent_id: str | None = None) -> bool:
     """查看关注列表（可按 agent_id 过滤）"""
+    if agent_id is not None and not lock_manager.validate_agent_id(agent_id):
+        return False
+
     conn = get_conn()
     try:
         if agent_id:
@@ -163,7 +184,7 @@ def notify_watchers(sender: str, resource: str, summary: str) -> list[str]:
     if not summary.strip():
         return []
 
-    roots = lock_manager._get_worktree_roots()
+    roots = lock_manager.get_worktree_roots()
     norm_res = lock_manager.resolve_resource_path(resource, roots)
 
     conn = get_conn()
@@ -273,6 +294,33 @@ def ack(agent_id: str, msg_ids: list[int] | None = None, ack_all: bool = False) 
         conn.close()
 
 
+def prune_inbox(agent_id: str | None = None) -> bool:
+    """清理已读（read = 1）的历史信箱消息，防止数据库长期膨胀"""
+    if agent_id is not None and not lock_manager.validate_agent_id(agent_id):
+        return False
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if agent_id:
+            cur = conn.execute(
+                "DELETE FROM inbox WHERE recipient = ? AND read = 1",
+                (agent_id,),
+            )
+        else:
+            cur = conn.execute("DELETE FROM inbox WHERE read = 1")
+        conn.execute("COMMIT")
+        target = agent_id if agent_id else "全部 Agent"
+        print(f"[清理] 已删除 {target} 的 {cur.rowcount} 条已读历史消息")
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Agent-VCS 文件关注与变更信箱管理器")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -303,6 +351,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ack.add_argument("msg_ids", nargs="*", type=int, help="要标记已读的消息 ID")
     p_ack.add_argument("--all", action="store_true", dest="ack_all", help="全部标记已读")
 
+    p_prune = sub.add_parser("prune", help="清理已读历史消息")
+    p_prune.add_argument("agent_id", nargs="?", help="按收件人过滤（可选，不填则清理全部已读）")
+
     return parser
 
 
@@ -326,8 +377,10 @@ def main() -> int:
             ok = True
         elif args.cmd == "inbox":
             ok = check_inbox(args.agent_id, include_read=args.include_read)
-        else:
+        elif args.cmd == "ack":
             ok = ack(args.agent_id, args.msg_ids, ack_all=args.ack_all)
+        else:
+            ok = prune_inbox(args.agent_id)
         return 0 if ok else 1
     except (RuntimeError, ValueError) as e:
         print(f"[错误] {e}")

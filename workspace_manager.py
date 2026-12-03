@@ -3,8 +3,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import ast_analyzer
-import inbox_manager
 import lock_manager
 
 
@@ -25,7 +23,7 @@ def run_git(
 
 
 def _git_show_text(repo_root: Path, rev: str, git_path: str) -> str:
-    """从指定 Git 提交读取文件内容；文件不存在时返回空字符串，兼容 UTF-8 BOM 与 GBK"""
+    """从指定 Git 提交读取文件内容；仅当确认文件不存在时返回空串，其余 Git 错误抛出异常"""
     res = subprocess.run(
         ["git", "-c", "core.quotepath=false", "show", f"{rev}:{git_path}"],
         cwd=repo_root,
@@ -33,7 +31,14 @@ def _git_show_text(repo_root: Path, rev: str, git_path: str) -> str:
         check=False,
     )
     if res.returncode != 0:
-        return ""
+        err = res.stderr.decode("utf-8", errors="replace")
+        err_lower = err.lower()
+        if any(
+            hint in err_lower
+            for hint in ("does not exist", "exists on disk", "unknown revision")
+        ):
+            return ""
+        raise RuntimeError(f"无法读取 {rev}:{git_path}：{err.strip()}")
 
     raw = res.stdout
     for enc in ("utf-8-sig", "utf-8", "gb18030"):
@@ -44,6 +49,27 @@ def _git_show_text(repo_root: Path, rev: str, git_path: str) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _parse_name_status_z(raw: str) -> list[tuple[str, str, str]]:
+    """解析 git diff --name-status -z 输出，返回 [(status, old_path, new_path), ...]"""
+    tokens = raw.split("\0")
+    items: list[tuple[str, str, str]] = []
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:
+            i += 1
+            continue
+        if status.startswith(("R", "C")):
+            if i + 2 < len(tokens):
+                items.append((status, tokens[i + 1], tokens[i + 2]))
+            i += 3
+        else:
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                items.append((status, tokens[i + 1], tokens[i + 1]))
+            i += 2
+    return items
+
+
 def _notify_merged_changes(
     repo_root: Path,
     agent_id: str,
@@ -52,40 +78,61 @@ def _notify_merged_changes(
     message: str,
 ) -> None:
     """合并完成后，对 .py 文件做 AST 接口比对，并向关注者投递变更通知"""
+    try:
+        import ast_analyzer
+        import inbox_manager
+    except ImportError as e:
+        print(f"[警告] 未启用变更通知（缺少模块：{e}）")
+        return
+
     res = run_git(
-        ["diff", "--name-only", "-z", before_sha, "HEAD"],
+        ["diff", "--name-status", "-z", before_sha, "HEAD"],
         cwd=repo_root,
         check=False,
     )
     if res.returncode != 0:
         return
 
-    changed_paths = [p for p in res.stdout.split("\0") if p]
-    for git_path in changed_paths:
-        if git_path.lower().endswith(".py"):
-            old_src = _git_show_text(repo_root, before_sha, git_path)
-            new_src = _git_show_text(repo_root, "HEAD", git_path)
-            diff = ast_analyzer.diff_sources(old_src, new_src, file_path=git_path)
+    for status, old_path, new_path in _parse_name_status_z(res.stdout):
+        target_path = new_path
+        if target_path.lower().endswith(".py"):
+            try:
+                if status.startswith("A"):
+                    old_src = ""
+                    new_src = _git_show_text(repo_root, "HEAD", new_path)
+                elif status.startswith("D"):
+                    old_src = _git_show_text(repo_root, before_sha, old_path)
+                    new_src = ""
+                else:
+                    old_src = _git_show_text(repo_root, before_sha, old_path)
+                    new_src = _git_show_text(repo_root, "HEAD", new_path)
+            except RuntimeError as e:
+                summary = f"[提醒] {e}，请手动确认 {target_path} 的接口变动。"
+                recipients = inbox_manager.notify_watchers(agent_id, target_path, summary)
+                if recipients:
+                    print(f"[通知] {target_path} 的读取异常提醒已投递给：{recipients}")
+                continue
 
+            diff = ast_analyzer.diff_sources(old_src, new_src, file_path=target_path)
             if diff.get("error"):
                 summary = (
-                    f"[提醒] {git_path} 已合并到 {base_branch}，"
+                    f"[提醒] {target_path} 已合并到 {base_branch}，"
                     f"但 AST 解析失败（{diff['error']}），请手动确认接口变动。"
                 )
             elif diff.get("has_changes"):
                 summary = ast_analyzer.format_diff_report(diff)
             else:
-                print(f"[AST] {git_path} 仅改动内部实现或注释，对外接口未变，跳过通知。")
+                print(f"[AST] {target_path} 仅改动内部实现或注释，对外接口未变，跳过通知。")
                 continue
         else:
             summary = (
-                f"[文件更新] {git_path} 已被 {agent_id} 修改并合并到 {base_branch}"
+                f"[文件更新] {target_path} 已被 {agent_id} 修改并合并到 {base_branch}"
                 f"（提交说明：{message}）。"
             )
 
-        recipients = inbox_manager.notify_watchers(agent_id, git_path, summary)
+        recipients = inbox_manager.notify_watchers(agent_id, target_path, summary)
         if recipients:
-            print(f"[通知] {git_path} 的变更提醒已投递给：{recipients}")
+            print(f"[通知] {target_path} 的变更提醒已投递给：{recipients}")
 
 
 def get_main_repo_root() -> Path:
@@ -298,13 +345,13 @@ def finish(agent_id: str, message: str) -> bool:
     except Exception as e:
         print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
 
-    # 8. 合并成功后拆除隔间并解锁
+    # 8. 合并成功后拆除隔间并解锁（同时清理该 Agent 的关注订阅）
     abort(agent_id)
     return True
 
 
 def abort(agent_id: str) -> bool:
-    """拆除隔间、清理索引、删除临时分支，且通过最外层 finally 保证必定释放锁"""
+    """拆除隔间、清理索引、删除临时分支，且通过最外层 finally 保证清理关注与释放锁"""
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
@@ -332,6 +379,14 @@ def abort(agent_id: str) -> bool:
         if br_res.returncode == 0:
             print(f"[清理] 已删除临时分支：{branch_name}")
     finally:
+        try:
+            import inbox_manager
+
+            removed = inbox_manager.clear_watchers(agent_id)
+            if removed:
+                print(f"[清理] 已移除 {agent_id} 的 {removed} 条文件关注记录")
+        except Exception as e:
+            print(f"[警告] 清理关注记录失败：{e}")
         lock_manager.unlock(agent_id)
 
     return ok
