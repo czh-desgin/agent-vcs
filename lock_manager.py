@@ -1,5 +1,6 @@
 import argparse
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -106,8 +107,25 @@ def _wal_disable_reason(db_path: str) -> str | None:
     return None
 
 
+def _set_journal_mode_with_retry(
+    conn: sqlite3.Connection, target_mode: str, retries: int = 25
+) -> None:
+    """多进程冷启动同时建库时，安全重试 PRAGMA journal_mode 切换"""
+    for attempt in range(retries):
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode.lower() != target_mode:
+                conn.execute(f"PRAGMA journal_mode = {target_mode.upper()}")
+            return
+        except sqlite3.OperationalError as e:
+            err = str(e).lower()
+            if ("locked" not in err and "busy" not in err) or attempt == retries - 1:
+                raise
+            time.sleep(random.uniform(0.01, 0.05))
+
+
 def ensure_schema(conn: sqlite3.Connection, db_path: str):
-    """按需开启 WAL（规避网络盘与云同步目录）并建表，避免每次连接都触发无谓的写事务"""
+    """按需开启 WAL（规避网络盘与云同步目录）并建表，兼容多进程同时冷启动建库"""
     global _WAL_WARNED
     disable_reason = _wal_disable_reason(db_path)
     target_mode = "delete" if disable_reason else "wal"
@@ -115,14 +133,12 @@ def ensure_schema(conn: sqlite3.Connection, db_path: str):
         print(f"[提示] 已关闭 SQLite WAL 模式（原因：{disable_reason}），改用 DELETE 日志模式。")
         _WAL_WARNED = True
 
-    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-    if mode.lower() != target_mode:
-        conn.execute(f"PRAGMA journal_mode = {target_mode.upper()}")
+    _set_journal_mode_with_retry(conn, target_mode)
 
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='locks'"
-    ).fetchone()
-    if exists is not None:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('locks', 'merge_mutex')"
+    ).fetchall()
+    if len(rows) == 2:
         return
 
     conn.execute("BEGIN IMMEDIATE")
@@ -130,6 +146,13 @@ def ensure_schema(conn: sqlite3.Connection, db_path: str):
         conn.execute("""
             CREATE TABLE IF NOT EXISTS locks (
                 resource TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS merge_mutex (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
                 agent_id TEXT NOT NULL,
                 expires_at REAL NOT NULL
             )
@@ -147,6 +170,57 @@ def get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     ensure_schema(conn, db_path)
     return conn
+
+
+def acquire_merge_mutex(agent_id: str, ttl: int = 30, wait_timeout: float = 15.0) -> bool:
+    """获取主分支合并互斥锁（独立表，不与文件路径锁重叠），防止并发 finish 争抢主工作区索引"""
+    if not validate_agent_id(agent_id):
+        return False
+
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    while True:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            conn.execute("DELETE FROM merge_mutex WHERE expires_at < ?", (now,))
+            row = conn.execute("SELECT agent_id FROM merge_mutex WHERE id = 1").fetchone()
+            if row is None or row[0] == agent_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO merge_mutex (id, agent_id, expires_at) VALUES (1, ?, ?)",
+                    (agent_id, now + ttl),
+                )
+                conn.execute("COMMIT")
+                return True
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(random.uniform(0.04, 0.12))
+
+
+def release_merge_mutex(agent_id: str) -> None:
+    """释放当前 Agent 持有的主分支合并互斥锁"""
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM merge_mutex WHERE id = 1 AND agent_id = ?",
+            (agent_id,),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool:

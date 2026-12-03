@@ -1,6 +1,8 @@
 import argparse
+import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import lock_manager
@@ -19,6 +21,30 @@ def run_git(
         errors="replace",
         capture_output=True,
         check=check,
+    )
+
+
+def run_git_retry(
+    args: list[str],
+    cwd: Path | None = None,
+    attempts: int = 6,
+    base_delay: float = 0.15,
+) -> subprocess.CompletedProcess[str]:
+    """仅对 .git/index.lock 竞争做带抖动的指数退避重试，其它错误立即抛出"""
+    last: subprocess.CompletedProcess[str] | None = None
+    for i in range(attempts):
+        res = run_git(args, cwd=cwd, check=False)
+        if res.returncode == 0:
+            return res
+        last = res
+        if "index.lock" not in (res.stderr or "") or i == attempts - 1:
+            raise subprocess.CalledProcessError(
+                res.returncode, args, output=res.stdout, stderr=res.stderr
+            )
+        time.sleep(base_delay * (2**i) + random.uniform(0.0, 0.08))
+    assert last is not None
+    raise subprocess.CalledProcessError(
+        last.returncode, args, output=last.stdout, stderr=last.stderr
     )
 
 
@@ -260,7 +286,7 @@ def spawn(agent_id: str, resources: list[str], ttl: int = 300) -> bool:
 
 
 def finish(agent_id: str, message: str) -> bool:
-    """安检验收 -> 隔间内提交 -> 切回主分支 -> 合并 -> AST 变更通知 -> 拆隔间并解锁"""
+    """安检验收 -> 隔间内提交 -> 获取合并互斥位 -> 切回主分支并合并 -> AST 通知 -> 拆隔间并解锁"""
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
@@ -301,7 +327,7 @@ def finish(agent_id: str, message: str) -> bool:
         )
         return False
 
-    # 4. 在隔间内暂存并提交
+    # 4. 在隔间内暂存并提交（使用隔间独立索引，互不阻塞）
     try:
         run_git(["add", "-A"], cwd=wt_path)
         diff_chk = run_git(["diff", "--cached", "--quiet"], cwd=wt_path, check=False)
@@ -313,37 +339,63 @@ def finish(agent_id: str, message: str) -> bool:
         print(f"[错误] 隔间提交失败（现场已保留）：\n{e.stderr.strip()}")
         return False
 
-    # 5. 切回主分支并记录合并前提交号
+    # 5~7. 获取主分支合并互斥位，防止并发 finish 争抢 .git/index.lock 或相互中断 merge
+    if not lock_manager.acquire_merge_mutex(agent_id, ttl=30, wait_timeout=15.0):
+        print(
+            f"[错误] 等待主分支合并通道超时（另一个 finish 正在进行中）。\n"
+            f"请稍后重试 finish {agent_id}（隔间与提交已保留）。"
+        )
+        return False
+
     base_branch = get_default_branch(repo_root)
     try:
-        run_git(["checkout", base_branch], cwd=repo_root)
-        before_sha = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
-    except subprocess.CalledProcessError as e:
-        print(
-            f"[错误] 无法切换到主分支 {base_branch}（主仓库可能有未提交改动，隔间提交已保留）：\n"
-            f"{e.stderr.strip()}"
-        )
-        return False
+        # 5. 切回主分支并记录合并前提交号
+        try:
+            run_git_retry(["checkout", base_branch], cwd=repo_root)
+            before_sha = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
+        except subprocess.CalledProcessError as e:
+            detail = (e.stderr or "").strip()
+            if "index.lock" in detail:
+                print(
+                    f"[错误] 另一个 Git 进程正在占用主仓库索引（.git/index.lock）。\n"
+                    f"这不是你有未提交改动，而是一次并发竞争。\n"
+                    f"请稍后重试 finish {agent_id}（隔间与提交已保留）：\n{detail}"
+                )
+            else:
+                print(
+                    f"[错误] 无法切换到主分支 {base_branch}（主仓库可能有未提交改动，隔间提交已保留）：\n"
+                    f"{detail}"
+                )
+            return False
 
-    # 6. 合并回主分支（失败时无条件执行 git merge --abort 保全主干）
-    try:
-        run_git(["merge", "--no-edit", branch_name], cwd=repo_root)
-        print(
-            f"[交货成功] {agent_id} 的改动 {sorted(changed)} 已安全合并到 {base_branch}！"
-        )
-    except subprocess.CalledProcessError as e:
-        run_git(["merge", "--abort"], cwd=repo_root, check=False)
-        print(
-            f"[回滚] 合并分支 {branch_name} 失败，已执行 git merge --abort 保全 {base_branch} 分支"
-            f"（隔间与提交已保留，请排查冲突）：\n{e.stderr.strip()}"
-        )
-        return False
+        # 6. 合并回主分支（失败时无条件执行 git merge --abort 保全主干）
+        try:
+            run_git_retry(["merge", "--no-edit", branch_name], cwd=repo_root)
+            print(
+                f"[交货成功] {agent_id} 的改动 {sorted(changed)} 已安全合并到 {base_branch}！"
+            )
+        except subprocess.CalledProcessError as e:
+            run_git(["merge", "--abort"], cwd=repo_root, check=False)
+            detail = (e.stderr or "").strip()
+            if "index.lock" in detail:
+                print(
+                    f"[错误] 合并时主仓库索引（.git/index.lock）被外部进程占用，已回滚合并。\n"
+                    f"请稍后重试 finish {agent_id}（隔间与提交已保留）：\n{detail}"
+                )
+            else:
+                print(
+                    f"[回滚] 合并分支 {branch_name} 失败，已执行 git merge --abort 保全 {base_branch} 分支"
+                    f"（隔间与提交已保留，请排查冲突）：\n{detail}"
+                )
+            return False
 
-    # 7. AST 接口比对与信箱通知（异常隔离，不影响已成功的合并与清理）
-    try:
-        _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
-    except Exception as e:
-        print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
+        # 7. AST 接口比对与信箱通知（异常隔离，不影响已成功的合并与清理）
+        try:
+            _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
+        except Exception as e:
+            print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
+    finally:
+        lock_manager.release_merge_mutex(agent_id)
 
     # 8. 合并成功后拆除隔间并解锁（同时清理该 Agent 的关注订阅）
     abort(agent_id)
