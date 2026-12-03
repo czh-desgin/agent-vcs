@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import ast_analyzer
+import inbox_manager
 import lock_manager
 
 
@@ -20,6 +22,70 @@ def run_git(
         capture_output=True,
         check=check,
     )
+
+
+def _git_show_text(repo_root: Path, rev: str, git_path: str) -> str:
+    """从指定 Git 提交读取文件内容；文件不存在时返回空字符串，兼容 UTF-8 BOM 与 GBK"""
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "show", f"{rev}:{git_path}"],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ""
+
+    raw = res.stdout
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _notify_merged_changes(
+    repo_root: Path,
+    agent_id: str,
+    before_sha: str,
+    base_branch: str,
+    message: str,
+) -> None:
+    """合并完成后，对 .py 文件做 AST 接口比对，并向关注者投递变更通知"""
+    res = run_git(
+        ["diff", "--name-only", "-z", before_sha, "HEAD"],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0:
+        return
+
+    changed_paths = [p for p in res.stdout.split("\0") if p]
+    for git_path in changed_paths:
+        if git_path.lower().endswith(".py"):
+            old_src = _git_show_text(repo_root, before_sha, git_path)
+            new_src = _git_show_text(repo_root, "HEAD", git_path)
+            diff = ast_analyzer.diff_sources(old_src, new_src, file_path=git_path)
+
+            if diff.get("error"):
+                summary = (
+                    f"[提醒] {git_path} 已合并到 {base_branch}，"
+                    f"但 AST 解析失败（{diff['error']}），请手动确认接口变动。"
+                )
+            elif diff.get("has_changes"):
+                summary = ast_analyzer.format_diff_report(diff)
+            else:
+                print(f"[AST] {git_path} 仅改动内部实现或注释，对外接口未变，跳过通知。")
+                continue
+        else:
+            summary = (
+                f"[文件更新] {git_path} 已被 {agent_id} 修改并合并到 {base_branch}"
+                f"（提交说明：{message}）。"
+            )
+
+        recipients = inbox_manager.notify_watchers(agent_id, git_path, summary)
+        if recipients:
+            print(f"[通知] {git_path} 的变更提醒已投递给：{recipients}")
 
 
 def get_main_repo_root() -> Path:
@@ -98,7 +164,6 @@ def spawn(agent_id: str, resources: list[str], ttl: int = 300) -> bool:
         return False
 
     repo_root = get_main_repo_root()
-    # 先清理已被手动删除的孤儿 worktree 元数据，避免后续分支操作被死锁
     run_git(["worktree", "prune"], cwd=repo_root, check=False)
 
     wt_root = get_worktree_root(repo_root)
@@ -148,7 +213,7 @@ def spawn(agent_id: str, resources: list[str], ttl: int = 300) -> bool:
 
 
 def finish(agent_id: str, message: str) -> bool:
-    """安检验收 -> 隔间内提交 -> 切回主分支 -> 合并（失败强制 abort） -> 拆隔间并解锁"""
+    """安检验收 -> 隔间内提交 -> 切回主分支 -> 合并 -> AST 变更通知 -> 拆隔间并解锁"""
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
@@ -201,10 +266,11 @@ def finish(agent_id: str, message: str) -> bool:
         print(f"[错误] 隔间提交失败（现场已保留）：\n{e.stderr.strip()}")
         return False
 
-    # 5. 切回主分支（单独捕获，与 merge 冲突区分开）
+    # 5. 切回主分支并记录合并前提交号
     base_branch = get_default_branch(repo_root)
     try:
         run_git(["checkout", base_branch], cwd=repo_root)
+        before_sha = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
     except subprocess.CalledProcessError as e:
         print(
             f"[错误] 无法切换到主分支 {base_branch}（主仓库可能有未提交改动，隔间提交已保留）：\n"
@@ -226,7 +292,13 @@ def finish(agent_id: str, message: str) -> bool:
         )
         return False
 
-    # 7. 合并成功后拆除隔间并解锁
+    # 7. AST 接口比对与信箱通知（异常隔离，不影响已成功的合并与清理）
+    try:
+        _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
+    except Exception as e:
+        print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
+
+    # 8. 合并成功后拆除隔间并解锁
     abort(agent_id)
     return True
 
