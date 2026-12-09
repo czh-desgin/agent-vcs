@@ -163,7 +163,7 @@ def vcs_spawn(
     auto_watch: bool = True,
 ) -> str:
     """为指定 Agent 原子抢占文件锁并创建独立的 Git worktree 隔间（.worktrees/<agent_id>）。
-    默认自动扫描所锁 .py 文件的本地导入依赖并加入关注列表，且自动回收已过期的纯脏僵尸隔间。
+    默认自动扫描所锁 .py 文件的本地导入依赖并加入关注列表，并只读巡检过期空隔间（不自动删除）。
     """
     return _capture_call(
         workspace_manager.spawn,
@@ -205,12 +205,19 @@ def vcs_abort(agent_id: str) -> str:
 
 
 @mcp.tool()
-def vcs_reap(dry_run: bool = False, force: bool = False) -> str:
-    """回滚并清理锁已过期的僵尸 worktree 隔间（默认跳过含未合并提交的分支，force=True 才强制清理）。"""
+def vcs_reap(
+    dry_run: bool = False,
+    force: bool = False,
+    grace_seconds: int = workspace_manager.DEFAULT_REAP_GRACE_SECONDS,
+) -> str:
+    """清理锁已过期且超过宽限期的空僵尸 worktree 隔间。
+    默认跳过未满宽限期、含未提交改动或含未合并提交的隔间；force=True 才强制清理。
+    """
     return _capture_call(
         workspace_manager.reap,
         dry_run=dry_run,
         force=force,
+        grace_seconds=grace_seconds,
     )
 
 
@@ -327,13 +334,13 @@ def vcs_unwatch(
 
 @mcp.tool()
 def vcs_inbox(agent_id: str, include_read: bool = False) -> str:
-    """检查指定 Agent 的消息信箱（默认只返回未读的接口变更提醒，include_read=True 可查看历史已读消息）。"""
+    """检查指定 Agent 的消息信箱（默认只返回未读变更；不触发锁续约，保活请显式调用 vcs_heartbeat）。"""
     return _capture_call(
         inbox_manager.check_inbox,
         agent_id,
         include_read=include_read,
         agent_id=agent_id,
-        auto_renew=True,
+        auto_renew=False,
         inject_inbox=False,
     )
 
@@ -344,14 +351,14 @@ def vcs_ack(
     msg_ids: list[int] | None = None,
     ack_all: bool = False,
 ) -> str:
-    """将指定 Agent 信箱中的消息标记为已读（可传具体 msg_ids 列表，或设置 ack_all=True 全部确认）。"""
+    """将指定 Agent 信箱中的消息标记为已读（不触发锁续约，保活请显式调用 vcs_heartbeat）。"""
     return _capture_call(
         inbox_manager.ack,
         agent_id,
         msg_ids,
         ack_all=ack_all,
         agent_id=agent_id,
-        auto_renew=True,
+        auto_renew=False,
         inject_inbox=False,
     )
 

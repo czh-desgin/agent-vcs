@@ -7,6 +7,8 @@ from pathlib import Path
 
 import lock_manager
 
+DEFAULT_REAP_GRACE_SECONDS = 600
+
 
 def run_git(
     args: list[str],
@@ -261,10 +263,18 @@ def get_changed_files(wt_path: Path) -> set[str]:
     return changed
 
 
-def reap(dry_run: bool = False, force: bool = False, quiet: bool = False) -> list[str]:
-    """回收租约已过期的僵尸隔间：
-    - 仅处理 .worktrees/<agent_id> 中已无有效锁、且未持有合并互斥锁的隔间；
-    - 默认保护含未合并提交的分支（如合并冲突现场），传 force=True 才强制清理。
+def reap(
+    dry_run: bool = False,
+    force: bool = False,
+    quiet: bool = False,
+    grace_seconds: int = DEFAULT_REAP_GRACE_SECONDS,
+) -> list[str]:
+    """回收租约已过期的僵尸隔间（五道保护闸，单次批量查库）：
+    1. 持有有效锁 -> 跳过（零 Git 开销）
+    2. 持有有效 merge_mutex -> 跳过
+    3. 锁过期未满 grace_seconds 宽限期 -> 默认跳过（force=True 可绕过）
+    4. 分支存在未合并提交 -> 默认跳过（force=True 可绕过）
+    5. 隔间存在未提交改动 -> 默认跳过（force=True 可绕过，防止销毁正在作业的半成品）
     """
     repo_root = get_main_repo_root()
     wt_root = get_worktree_root(repo_root)
@@ -273,8 +283,10 @@ def reap(dry_run: bool = False, force: bool = False, quiet: bool = False) -> lis
             print("[回收] 当前没有活跃的 .worktrees 目录，无需清理。")
         return []
 
-    base_branch = get_default_branch(repo_root)
-    merge_owner = lock_manager.get_active_merge_mutex_owner()
+    grace = max(0, grace_seconds)
+    agent_max_exp, merge_owner = lock_manager.get_lock_snapshot()
+    now = time.time()
+    base_branch: str | None = None
     reaped: list[str] = []
 
     for entry in sorted(wt_root.iterdir(), key=lambda p: p.name):
@@ -285,8 +297,22 @@ def reap(dry_run: bool = False, force: bool = False, quiet: bool = False) -> lis
             continue
         if agent_id == merge_owner:
             continue
-        if lock_manager.get_agent_locks(agent_id):
-            continue
+
+        max_exp = agent_max_exp.get(agent_id)
+        if max_exp is not None:
+            if max_exp >= now:
+                continue
+            expired_for = now - max_exp
+            if expired_for < grace and not force:
+                if not quiet:
+                    print(
+                        f"[跳过回收] {agent_id} 锁刚过期 {int(expired_for)} 秒，仍在 {grace} 秒宽限期内"
+                        "（确认立即清理请使用 --force）。"
+                    )
+                continue
+
+        if base_branch is None:
+            base_branch = get_default_branch(repo_root)
 
         branch_name = f"agent/{agent_id}"
         commits_ahead = 0
@@ -312,13 +338,33 @@ def reap(dry_run: bool = False, force: bool = False, quiet: bool = False) -> lis
                 )
             continue
 
+        # 第四道核心安全闸：保护尚未提交的工作区改动
+        try:
+            dirty = get_changed_files(entry)
+        except subprocess.CalledProcessError:
+            if not force:
+                if not quiet:
+                    print(
+                        f"[跳过回收] {agent_id} 隔间状态无法读取（疑似目录异常；确认清理请使用 --force）。"
+                    )
+                continue
+            dirty = set()
+
+        if dirty and not force:
+            if not quiet:
+                print(
+                    f"[跳过回收] {agent_id} 锁已过期，但隔间内有 {len(dirty)} 个未提交改动：{sorted(dirty)}"
+                    "（疑似正在作业或未保存现场；确认丢弃请使用 --force）。"
+                )
+            continue
+
         if dry_run:
             if not quiet:
-                print(f"[待回收] {agent_id}（锁已过期，隔间：{entry}）")
+                print(f"[待回收] {agent_id}（锁已过期且无未保存改动，隔间：{entry}）")
             reaped.append(agent_id)
         else:
             if not quiet:
-                print(f"[回收] 检测到过期僵尸隔间 {agent_id}，正在回滚并清理...")
+                print(f"[回收] 检测到过期僵尸隔间 {agent_id}，正在清理...")
             abort(agent_id)
             reaped.append(agent_id)
 
@@ -333,20 +379,23 @@ def spawn(
     ttl: int = 300,
     auto_watch: bool = True,
 ) -> bool:
-    """校验 ID -> 清理残留与过期僵尸隔间 -> 检查隔间与分支 -> 原子抢锁 -> 开隔间 -> 自动追踪依赖"""
+    """校验 ID -> 清理残留元数据并只读巡检过期空隔间 -> 原子抢锁 -> 开隔间 -> 自动追踪依赖"""
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
     repo_root = get_main_repo_root()
     run_git(["worktree", "prune"], cwd=repo_root, check=False)
 
-    # 静默回收已过期的纯脏僵尸隔间（保护含未合并提交的分支）
+    # 仅做 dry_run 巡检提示，绝不在无关 Agent 的 spawn 中静默删除任何隔间
     try:
-        reaped = reap(dry_run=False, force=False, quiet=True)
-        if reaped:
-            print(f"[自动回收] 已清理过期僵尸工作区：{reaped}")
+        stale = reap(dry_run=True, force=False, quiet=True)
+        if stale:
+            print(
+                f"[提示] 检测到 {len(stale)} 个可回收的过期空隔间：{stale}，"
+                "确认清理请执行 vcs_reap 或 python workspace_manager.py reap。"
+            )
     except Exception as e:
-        print(f"[警告] 自动检查僵尸工作区失败（继续执行 spawn）：{e}")
+        print(f"[警告] 检查过期工作区失败（继续执行 spawn）：{e}")
 
     wt_root = get_worktree_root(repo_root)
     wt_path = wt_root / agent_id
@@ -588,9 +637,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_abort = sub.add_parser("abort", help="强制拆除隔间、删分支并释放锁")
     p_abort.add_argument("agent_id", help="Agent 标识")
 
-    p_reap = sub.add_parser("reap", help="回滚并清理锁已过期的僵尸 worktree 隔间")
+    p_reap = sub.add_parser("reap", help="清理锁已过期且无未保存改动的僵尸 worktree 隔间")
     p_reap.add_argument("--dry-run", action="store_true", help="仅列出可回收的僵尸隔间，不执行删除")
-    p_reap.add_argument("--force", action="store_true", help="强制清理含未合并提交的过期隔间")
+    p_reap.add_argument("--force", action="store_true", help="强制清理含未提交改动、未合并提交或未满宽限期的过期隔间")
+    p_reap.add_argument(
+        "--grace",
+        type=int,
+        default=DEFAULT_REAP_GRACE_SECONDS,
+        help=f"锁过期后的宽限秒数（默认 {DEFAULT_REAP_GRACE_SECONDS}）",
+    )
 
     sub.add_parser("list", help="列出当前活跃工作区")
     return parser
@@ -615,7 +670,7 @@ def main() -> int:
         elif cmd == "abort":
             ok = abort(args.agent_id)
         elif cmd == "reap":
-            reap(dry_run=args.dry_run, force=args.force)
+            reap(dry_run=args.dry_run, force=args.force, grace_seconds=args.grace)
             ok = True
         else:
             ok = list_workspaces()

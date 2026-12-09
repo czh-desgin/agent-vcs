@@ -160,51 +160,90 @@ class AgentVcsIntegrationTests(unittest.TestCase):
         self.assertIn("Weapon.fire", msgs[0][2])
         self.assertTrue(workspace_manager.abort("agent_B"))
 
-    def test_reap_cleans_expired_dirty_and_protects_live_or_unmerged(self) -> None:
-        """reap 应回收过期的纯脏隔间，同时保护活跃隔间及含未合并提交的分支"""
-        (self.repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
-        (self.repo_dir / "b.py").write_text("y = 1\n", encoding="utf-8")
-        (self.repo_dir / "c.py").write_text("z = 1\n", encoding="utf-8")
+    def test_reap_respects_grace_and_protects_dirty_unmerged_and_live(self) -> None:
+        """reap 只回收超过宽限期的空僵尸隔间；保护活跃、宽限期内、有未提交改动及有未合并提交的隔间"""
+        for name in ("a.py", "b.py", "c.py", "d.py", "e.py"):
+            (self.repo_dir / name).write_text("x = 1\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "add abc"], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add files"], cwd=self.repo_dir, check=True, capture_output=True)
 
-        # 使用充足租约完成前置建房，避免建房耗时触发 spawn 提前自动回收
-        self.assertTrue(workspace_manager.spawn("dead_dirty", ["a.py"], ttl=300))
-        self.assertTrue(workspace_manager.spawn("alive_worker", ["b.py"], ttl=300))
-        self.assertTrue(workspace_manager.spawn("dead_committed", ["c.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("dead_clean_old", ["a.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("dead_clean_grace", ["b.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("dead_dirty_old", ["c.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("dead_committed_old", ["d.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("alive_worker", ["e.py"], ttl=300))
 
-        # dead_dirty 留下未提交脏改动
-        (self.repo_dir / ".worktrees" / "dead_dirty" / "a.py").write_text("x = 999\n", encoding="utf-8")
-        # dead_committed 留下一个未合并提交（模拟合并冲突保留现场）
-        dc_wt = self.repo_dir / ".worktrees" / "dead_committed"
-        (dc_wt / "c.py").write_text("z = 2\n", encoding="utf-8")
-        subprocess.run(["git", "add", "c.py"], cwd=dc_wt, check=True, capture_output=True)
+        # dead_dirty_old 留下未提交改动
+        (self.repo_dir / ".worktrees" / "dead_dirty_old" / "c.py").write_text("x = 999\n", encoding="utf-8")
+        # dead_committed_old 留下未合并提交
+        dc_wt = self.repo_dir / ".worktrees" / "dead_committed_old"
+        (dc_wt / "d.py").write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "d.py"], cwd=dc_wt, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "unmerged work"], cwd=dc_wt, check=True, capture_output=True)
 
-        # 确定性地将两个目标的锁设为已过期
+        now = time.time()
         conn = lock_manager.get_conn()
         try:
             conn.execute(
-                "UPDATE locks SET expires_at = ? WHERE agent_id IN ('dead_dirty', 'dead_committed')",
-                (time.time() - 10,),
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'dead_clean_grace'",
+                (now - 30,),
+            )
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id IN ('dead_clean_old', 'dead_dirty_old', 'dead_committed_old')",
+                (now - 700,),
             )
         finally:
             conn.close()
 
-        # 默认 reap：只清理 dead_dirty，保护 alive_worker 和 dead_committed
+        # 默认 reap（grace=600, force=False）：仅清理已过宽限期且干净的 dead_clean_old
         reaped = workspace_manager.reap(dry_run=False, force=False)
-        self.assertEqual(reaped, ["dead_dirty"])
-        self.assertFalse((self.repo_dir / ".worktrees" / "dead_dirty").exists())
+        self.assertEqual(reaped, ["dead_clean_old"])
+        self.assertFalse((self.repo_dir / ".worktrees" / "dead_clean_old").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "dead_clean_grace").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "dead_dirty_old").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "dead_committed_old").exists())
         self.assertTrue((self.repo_dir / ".worktrees" / "alive_worker").exists())
-        self.assertTrue((self.repo_dir / ".worktrees" / "dead_committed").exists())
 
-        # force=True 时才清理含未合并提交的过期隔间，但仍不碰活跃的 alive_worker
+        # force=True 时清理所有已过期隔间，但仍不碰活跃的 alive_worker
         reaped_force = workspace_manager.reap(dry_run=False, force=True)
-        self.assertEqual(reaped_force, ["dead_committed"])
-        self.assertFalse((self.repo_dir / ".worktrees" / "dead_committed").exists())
+        self.assertEqual(
+            sorted(reaped_force),
+            ["dead_clean_grace", "dead_committed_old", "dead_dirty_old"],
+        )
         self.assertTrue((self.repo_dir / ".worktrees" / "alive_worker").exists())
-
         self.assertTrue(workspace_manager.abort("alive_worker"))
+
+    def test_reap_must_not_destroy_uncommitted_work_on_unrelated_spawn(self) -> None:
+        """回归【12-1】：其他 Agent 常规 spawn 以及默认 reap 绝不得删除已过期隔间的未提交成果"""
+        (self.repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo_dir / "b.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add ab"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        self.assertTrue(workspace_manager.spawn("victim", ["a.py"], ttl=300))
+        victim_file = self.repo_dir / ".worktrees" / "victim" / "a.py"
+        victim_file.write_text("x = 999  # important uncommitted work\n", encoding="utf-8")
+
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'victim'",
+                (time.time() - 700,),
+            )
+        finally:
+            conn.close()
+
+        # 另一个无关 Agent 执行 spawn，不得删除 victim
+        self.assertTrue(workspace_manager.spawn("newbie", ["b.py"], ttl=300))
+        self.assertTrue(victim_file.is_file(), "无关 spawn 绝不得删除 victim 的隔间")
+        self.assertIn("x = 999", victim_file.read_text(encoding="utf-8"))
+
+        # 显式非强制 reap 同样必须保护未提交成果
+        self.assertEqual(workspace_manager.reap(dry_run=False, force=False), [])
+        self.assertTrue(victim_file.is_file(), "非强制 reap 绝不得删除含未提交改动的隔间")
+
+        self.assertTrue(workspace_manager.abort("newbie"))
+        self.assertTrue(workspace_manager.abort("victim"))
 
 
 class ConcurrencyTests(unittest.TestCase):
@@ -457,8 +496,8 @@ class McpServerTests(unittest.TestCase):
         clean = mcp_server.vcs_heartbeat("agent_B")
         self.assertNotIn("[安全点提醒]", clean)
 
-    def test_mcp_heartbeat_extends_without_shortening_and_readonly_never_renews(self) -> None:
-        """回归【10-2】【10-4】：显式心跳只延长不缩短；纯只读工具绝不续约"""
+    def test_mcp_heartbeat_extends_without_shortening_and_other_tools_never_renew(self) -> None:
+        """回归【10-2】【10-4】【12-3】：仅显式心跳续约且只延不缩；只读及 inbox/ack 绝不续约"""
         import mcp_server
 
         (self.repo_dir / "other.py").write_text("x = 1\n", encoding="utf-8")
@@ -470,11 +509,13 @@ class McpServerTests(unittest.TestCase):
 
         mcp_server.vcs_status()
         mcp_server.vcs_inspect("weapon.py")
+        mcp_server.vcs_inbox("agent_short")
+        mcp_server.vcs_ack("agent_short", ack_all=True)
         with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
             before_beat = conn.execute(
                 "SELECT expires_at FROM locks WHERE agent_id = 'agent_short'"
             ).fetchone()[0]
-        self.assertLess(before_beat - time.time(), 10, "只读工具不应触发自动续约")
+        self.assertLess(before_beat - time.time(), 10, "只读、inbox、ack 工具均不应触发自动续约")
 
         mcp_server.vcs_heartbeat("agent_short", ttl=300)
         mcp_server.vcs_heartbeat("agent_long", ttl=300)
@@ -494,8 +535,8 @@ class McpServerTests(unittest.TestCase):
         mcp_server.vcs_abort("agent_short")
         mcp_server.vcs_abort("agent_long")
 
-    def test_mcp_reap_recovers_expired_workspace(self) -> None:
-        """通过 MCP vcs_reap 回收已过期的僵尸隔间"""
+    def test_mcp_reap_respects_grace_and_recovers_expired_clean_workspace(self) -> None:
+        """通过 MCP vcs_reap 验证宽限期保护，并在超过宽限期后回收空僵尸隔间"""
         import mcp_server
 
         mcp_server.vcs_spawn("ghost_agent", ["weapon.py"], ttl=300)
@@ -503,6 +544,19 @@ class McpServerTests(unittest.TestCase):
             conn.execute(
                 "UPDATE locks SET expires_at = ? WHERE agent_id = 'ghost_agent'",
                 (time.time() - 10,),
+            )
+            conn.commit()
+
+        # 刚过期 10 秒，未满默认 600 秒宽限期 -> 应跳过保护
+        in_grace = mcp_server.vcs_reap()
+        self.assertIn("宽限期", in_grace)
+        self.assertTrue((self.repo_dir / ".worktrees" / "ghost_agent").exists())
+
+        # 超过宽限期后 -> 正常回收
+        with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'ghost_agent'",
+                (time.time() - 700,),
             )
             conn.commit()
 

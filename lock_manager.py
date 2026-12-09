@@ -237,6 +237,27 @@ def get_active_merge_mutex_owner() -> str | None:
         conn.close()
 
 
+def get_lock_snapshot() -> tuple[dict[str, float], str | None]:
+    """单次连接批量查询 (每个 Agent 的最大锁过期时间戳映射, 当前有效合并互斥锁持有者)，
+    避免 reap 按隔间数线性建连。
+    """
+    conn = get_conn()
+    try:
+        now = time.time()
+        lock_rows = conn.execute(
+            "SELECT agent_id, MAX(expires_at) FROM locks GROUP BY agent_id"
+        ).fetchall()
+        agent_max_exp = {row[0]: float(row[1]) for row in lock_rows}
+        mutex_row = conn.execute(
+            "SELECT agent_id FROM merge_mutex WHERE id = 1 AND expires_at >= ?",
+            (now,),
+        ).fetchone()
+        merge_owner = mutex_row[0] if mutex_row else None
+        return agent_max_exp, merge_owner
+    finally:
+        conn.close()
+
+
 def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool:
     if not validate_agent_id(agent_id):
         return False
@@ -293,7 +314,7 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
 
 
 def touch_locks(agent_id: str, min_ttl: int = 300) -> int:
-    """静默为指定 Agent 当前仍有效的锁续期（供 MCP 心跳或信箱确认保活）。
+    """静默为指定 Agent 当前仍有效的锁续期（供显式心跳保活）。
     不会复活已过期锁，也不会缩短剩余时间超过 min_ttl 的既有租约。
     """
     if min_ttl <= 0 or not AGENT_ID_PATTERN.fullmatch(agent_id):
