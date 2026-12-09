@@ -13,6 +13,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 import inbox_manager
 import lock_manager
@@ -244,6 +245,179 @@ class AgentVcsIntegrationTests(unittest.TestCase):
 
         self.assertTrue(workspace_manager.abort("newbie"))
         self.assertTrue(workspace_manager.abort("victim"))
+
+    def test_grace_period_survives_other_agent_lock_gc(self) -> None:
+        """回归【13-1】：A 锁刚过期后，其他 Agent 加锁触发 GC 不得架空 A 的 600s 宽限期，且保留行不误拦抢锁"""
+        (self.repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo_dir / "b.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add ab"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        self.assertTrue(workspace_manager.spawn("agent_A", ["a.py"], ttl=300))
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'agent_A'",
+                (time.time() - 10,),
+            )
+        finally:
+            conn.close()
+
+        # 另一 Agent 执行 spawn（内部触发 declare_lock GC），不得清掉 agent_A 的近期过期行
+        self.assertTrue(workspace_manager.spawn("agent_B", ["b.py"], ttl=300))
+
+        self.assertEqual(workspace_manager.reap(dry_run=True, force=False), [])
+        self.assertEqual(workspace_manager.reap(dry_run=False, force=False), [])
+        self.assertTrue((self.repo_dir / ".worktrees" / "agent_A").exists())
+
+        # agent_A 已过期的 a.py 仍可被其他 Agent 正常抢锁接管，保留行不会误报冲突
+        self.assertTrue(lock_manager.declare_lock("agent_B", ["a.py"], ttl=300))
+
+        self.assertTrue(workspace_manager.abort("agent_B"))
+        self.assertTrue(workspace_manager.abort("agent_A"))
+
+    def test_reap_cleans_unregistered_ghost_shell(self) -> None:
+        """回归【13-4】：空目录与失效 gitfile 空壳应可被 reap 回收，非空非 Git 目录维持保护"""
+        wt_root = self.repo_dir / ".worktrees"
+        ghost_empty = wt_root / "ghost_empty"
+        ghost_dangling = wt_root / "ghost_dangling"
+        ghost_with_files = wt_root / "ghost_with_files"
+        ghost_empty.mkdir(parents=True)
+        ghost_dangling.mkdir(parents=True)
+        ghost_with_files.mkdir(parents=True)
+        (ghost_dangling / ".git").write_text("gitdir: /nonexistent/worktree\n", encoding="utf-8")
+        (ghost_with_files / "notes.txt").write_text("keep me\n", encoding="utf-8")
+
+        candidates = workspace_manager.reap(dry_run=True, force=False)
+        self.assertEqual(sorted(candidates), ["ghost_dangling", "ghost_empty"])
+
+        cleaned = workspace_manager.reap(dry_run=False, force=False)
+        self.assertEqual(sorted(cleaned), ["ghost_dangling", "ghost_empty"])
+        self.assertFalse(ghost_empty.exists())
+        self.assertFalse(ghost_dangling.exists())
+        self.assertTrue(ghost_with_files.exists())
+
+    def test_reap_and_abort_protect_foreign_git_repo(self) -> None:
+        """回归【14-1】：.worktrees 下独立 Git 仓库（.git 为目录）绝不得被默认 reap 或直接 abort 误删"""
+        foreign_dir = self.repo_dir / ".worktrees" / "foreign"
+        foreign_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", str(self.repo_dir), str(foreign_dir)],
+            cwd=self.repo_dir,
+            check=True,
+            capture_output=True,
+        )
+        self.assertTrue((foreign_dir / ".git").is_dir())
+
+        # 默认 reap（dry_run / 实跑）均应跳过外来仓库
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(workspace_manager.reap(dry_run=True, force=False), [])
+            self.assertEqual(workspace_manager.reap(dry_run=False, force=False), [])
+        self.assertIn("外来 Git 仓库", buf.getvalue())
+        self.assertTrue(foreign_dir.exists())
+
+        # 绕过 reap 直接调用 abort 同样拒绝删除外来仓库并返回 False
+        self.assertFalse(workspace_manager.abort("foreign"))
+        self.assertTrue(foreign_dir.exists())
+
+        # 显式 force=True 才允许强制清理外来仓库
+        self.assertEqual(workspace_manager.reap(dry_run=False, force=True), ["foreign"])
+        self.assertFalse(foreign_dir.exists())
+
+    def test_reap_large_grace_falls_back_to_mtime_after_gc(self) -> None:
+        """回归【14-2】：锁行超出保留窗被 GC 后，传入大于保留窗的 grace_seconds 仍应按 mtime 保护"""
+        (self.repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo_dir / "b.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add ab"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        self.assertTrue(workspace_manager.spawn("agent_A", ["a.py"], ttl=300))
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'agent_A'",
+                (time.time() - 4000,),
+            )
+        finally:
+            conn.close()
+
+        # B spawn 触发 GC，清除超过 3600s 保留窗的 agent_A 过期锁行
+        self.assertTrue(workspace_manager.spawn("agent_B", ["b.py"], ttl=300))
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            candidates = workspace_manager.reap(dry_run=True, force=False, grace_seconds=7200)
+        self.assertEqual(candidates, [])
+        self.assertIn("超过过期锁保留窗", buf.getvalue())
+
+        self.assertTrue(workspace_manager.abort("agent_B"))
+        self.assertTrue(workspace_manager.abort("agent_A"))
+
+    def test_reap_does_not_report_failed_abort_as_reaped(self) -> None:
+        """回归【14-3】：当 abort 返回 False 时，reap 不得把失败的清理计入返回列表"""
+        self.assertTrue(workspace_manager.spawn("stuck_agent", ["weapon.py"], ttl=300))
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'stuck_agent'",
+                (time.time() - 700,),
+            )
+        finally:
+            conn.close()
+
+        with mock.patch.object(workspace_manager, "abort", return_value=False):
+            reaped = workspace_manager.reap(dry_run=False, force=False)
+        self.assertEqual(reaped, [])
+
+        self.assertTrue(workspace_manager.abort("stuck_agent"))
+
+    def test_reap_recheck_skips_if_agent_renews_before_delete(self) -> None:
+        """回归【14-4】：快照后、删除前若 Agent 刚刚续约，二次复查必须取消回收"""
+        self.assertTrue(workspace_manager.spawn("renewed_agent", ["weapon.py"], ttl=300))
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'renewed_agent'",
+                (time.time() - 700,),
+            )
+        finally:
+            conn.close()
+
+        with mock.patch.object(lock_manager, "get_agent_locks", return_value={"weapon.py"}):
+            reaped = workspace_manager.reap(dry_run=False, force=False)
+        self.assertEqual(reaped, [])
+        self.assertTrue((self.repo_dir / ".worktrees" / "renewed_agent").exists())
+
+        self.assertTrue(workspace_manager.abort("renewed_agent"))
+
+    def test_status_separates_active_locks_from_retained_expired_locks(self) -> None:
+        """回归【14-5】：status 仅在活跃锁列表展示有效锁，保留窗内过期行单独汇总计数"""
+        (self.repo_dir / "other.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "other.py"], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add other"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        self.assertTrue(lock_manager.declare_lock("agent_live", ["weapon.py"], ttl=300))
+        self.assertTrue(lock_manager.declare_lock("agent_old", ["other.py"], ttl=300))
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'agent_old'",
+                (time.time() - 30,),
+            )
+        finally:
+            conn.close()
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            lock_manager.status()
+        out = buf.getvalue()
+        self.assertIn("weapon.py -> agent_live", out)
+        self.assertNotIn("other.py -> agent_old", out)
+        self.assertIn("过期待清理：1 条（保留窗内）", out)
+
+        lock_manager.unlock("agent_live")
+        lock_manager.unlock("agent_old")
 
 
 class ConcurrencyTests(unittest.TestCase):

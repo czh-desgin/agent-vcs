@@ -10,6 +10,8 @@ from pathlib import Path
 
 AGENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SYNC_HINTS = ("onedrive", "dropbox", "坚果云", "nutstore", "googledrive", "icloud")
+# 过期锁行保留窗口（秒）：大于 reap 默认宽限期（600s），避免其他 Agent 加锁 GC 架空宽限判定
+EXPIRED_LOCK_RETENTION_SECONDS = 3600
 _WAL_WARNED = False
 
 
@@ -224,7 +226,7 @@ def release_merge_mutex(agent_id: str) -> None:
 
 
 def get_active_merge_mutex_owner() -> str | None:
-    """查询当前处于有效租约内的合并互斥锁持有者（用于防止 reap 误伤正在合并中的 Agent）"""
+    """查询当前处于有效租约内的合并互斥锁持有者（用于 reap 执行前复查防误伤）"""
     conn = get_conn()
     try:
         now = time.time()
@@ -282,12 +284,17 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
         conn.execute("BEGIN IMMEDIATE")
         now = time.time()
 
-        conn.execute("DELETE FROM locks WHERE expires_at < ?", (now,))
+        # 仅清理超出保留窗口的陈旧过期行，近期过期行留作 reap 宽限期基准
+        conn.execute(
+            "DELETE FROM locks WHERE expires_at < ?",
+            (now - EXPIRED_LOCK_RETENTION_SECONDS,),
+        )
 
+        # 冲突检查显式限定 expires_at >= now，避免保留中的已过期行误拦新加锁
         placeholders = ",".join("?" for _ in resources)
         conflicts = conn.execute(
-            f"SELECT resource, agent_id FROM locks WHERE resource IN ({placeholders}) AND agent_id != ?",
-            (*resources, agent_id),
+            f"SELECT resource, agent_id FROM locks WHERE resource IN ({placeholders}) AND agent_id != ? AND expires_at >= ?",
+            (*resources, agent_id, now),
         ).fetchall()
 
         if conflicts:
@@ -324,7 +331,10 @@ def touch_locks(agent_id: str, min_ttl: int = 300) -> int:
     try:
         conn.execute("BEGIN IMMEDIATE")
         now = time.time()
-        conn.execute("DELETE FROM locks WHERE expires_at < ?", (now,))
+        conn.execute(
+            "DELETE FROM locks WHERE expires_at < ?",
+            (now - EXPIRED_LOCK_RETENTION_SECONDS,),
+        )
         cur = conn.execute(
             "UPDATE locks SET expires_at = MAX(expires_at, ?) WHERE agent_id = ? AND expires_at >= ?",
             (now + min_ttl, agent_id, now),
@@ -356,10 +366,13 @@ def renew(agent_id: str, ttl: int = 60) -> bool:
             "SELECT COUNT(*) FROM locks WHERE agent_id = ?", (agent_id,)
         ).fetchone()[0]
 
-        conn.execute("DELETE FROM locks WHERE expires_at < ?", (now,))
+        conn.execute(
+            "DELETE FROM locks WHERE expires_at < ?",
+            (now - EXPIRED_LOCK_RETENTION_SECONDS,),
+        )
         cur = conn.execute(
-            "UPDATE locks SET expires_at = ? WHERE agent_id = ?",
-            (now + ttl, agent_id),
+            "UPDATE locks SET expires_at = ? WHERE agent_id = ? AND expires_at >= ?",
+            (now + ttl, agent_id, now),
         )
         conn.execute("COMMIT")
 
@@ -368,14 +381,14 @@ def renew(agent_id: str, ttl: int = 60) -> bool:
 
         if renewed == 0:
             if expired_dropped > 0:
-                print(f"[失败] {agent_id} 原有 {total_before} 把锁已全部过期并被清理，无法续期。")
+                print(f"[失败] {agent_id} 原有 {total_before} 把锁已全部过期，无法续期。")
             else:
                 print(f"[失败] {agent_id} 当前没有可续期的有效锁（未加锁）。")
             return False
 
         if expired_dropped > 0:
             print(
-                f"[警告] {agent_id} 原有 {total_before} 把锁，其中 {expired_dropped} 把已过期被清理，"
+                f"[警告] {agent_id} 原有 {total_before} 把锁，其中 {expired_dropped} 把已过期，"
                 f"仅 {renewed} 把成功续期 {ttl} 秒！"
             )
         else:
@@ -428,22 +441,28 @@ def status() -> bool:
     conn = get_conn()
     try:
         now = time.time()
-        rows = conn.execute(
-            "SELECT resource, agent_id, expires_at FROM locks"
+        active_rows = conn.execute(
+            "SELECT resource, agent_id, expires_at FROM locks WHERE expires_at >= ? ORDER BY resource",
+            (now,),
         ).fetchall()
+        expired_count = conn.execute(
+            "SELECT COUNT(*) FROM locks WHERE expires_at < ?",
+            (now,),
+        ).fetchone()[0]
     finally:
         conn.close()
 
     print(f"[数据库位置] {db_path}")
-    if not rows:
+    if not active_rows:
         print("[状态] 当前仓库完全空闲，无锁。")
-        return True
+    else:
+        print("[状态] 当前活跃锁：")
+        for res, owner, exp in active_rows:
+            left = max(0, int(exp - now))
+            print(f"  - {res} -> {owner} (剩余 {left}s)")
 
-    print("[状态] 当前活跃锁：")
-    for res, owner, exp in rows:
-        left = int(exp - now)
-        state = f"剩余 {left}s" if left > 0 else "已过期(待清理)"
-        print(f"  - {res} -> {owner} ({state})")
+    if expired_count > 0:
+        print(f"[提示] 过期待清理：{expired_count} 条（保留窗内）")
     return True
 
 

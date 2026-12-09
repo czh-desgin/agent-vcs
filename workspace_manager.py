@@ -1,5 +1,8 @@
 import argparse
+import os
 import random
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -8,6 +11,18 @@ from pathlib import Path
 import lock_manager
 
 DEFAULT_REAP_GRACE_SECONDS = 600
+
+
+def _rmtree_force(path: Path) -> None:
+    """强制删除目录树（兼容 Windows 下 .git/objects 只读属性）"""
+    def _on_error(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_error)
+    else:
+        shutil.rmtree(path, onerror=_on_error)
 
 
 def run_git(
@@ -269,12 +284,13 @@ def reap(
     quiet: bool = False,
     grace_seconds: int = DEFAULT_REAP_GRACE_SECONDS,
 ) -> list[str]:
-    """回收租约已过期的僵尸隔间（五道保护闸，单次批量查库）：
+    """回收租约已过期的僵尸隔间（多层保护闸 + 删除前二次复查）：
     1. 持有有效锁 -> 跳过（零 Git 开销）
     2. 持有有效 merge_mutex -> 跳过
-    3. 锁过期未满 grace_seconds 宽限期 -> 默认跳过（force=True 可绕过）
-    4. 分支存在未合并提交 -> 默认跳过（force=True 可绕过）
-    5. 隔间存在未提交改动 -> 默认跳过（force=True 可绕过，防止销毁正在作业的半成品）
+    3. 锁过期未满 grace_seconds 宽限期 -> 默认跳过（已被 GC 的有效 worktree 回退按 mtime 判宽限）
+    4. .git 为目录的独立外来仓库 -> 默认跳过（仅 force=True 放行）
+    5. 分支存在未合并提交 -> 默认跳过（force=True 可绕过）
+    6. 隔间存在未提交改动 -> 默认跳过（force=True 可绕过）；无 .git 空目录或失效 gitfile 视为可回收空壳
     """
     repo_root = get_main_repo_root()
     wt_root = get_worktree_root(repo_root)
@@ -284,6 +300,13 @@ def reap(
         return []
 
     grace = max(0, grace_seconds)
+    if grace >= lock_manager.EXPIRED_LOCK_RETENTION_SECONDS and not quiet:
+        print(
+            f"[警告] grace_seconds ({grace}s) 达到或超过过期锁保留窗 "
+            f"({lock_manager.EXPIRED_LOCK_RETENTION_SECONDS}s)，"
+            "已超出保留窗被 GC 的有效 worktree 将回退按目录修改时间判定宽限。"
+        )
+
     agent_max_exp, merge_owner = lock_manager.get_lock_snapshot()
     now = time.time()
     base_branch: str | None = None
@@ -308,6 +331,59 @@ def reap(
                     print(
                         f"[跳过回收] {agent_id} 锁刚过期 {int(expired_for)} 秒，仍在 {grace} 秒宽限期内"
                         "（确认立即清理请使用 --force）。"
+                    )
+                continue
+
+        # 守卫外来仓库：git worktree add 生成的 .git 必然是文件，目录说明是独立 Git 仓库
+        dot_git = entry / ".git"
+        is_foreign_repo = dot_git.is_dir()
+        if is_foreign_repo and not force:
+            if not quiet:
+                print(
+                    f"[跳过回收] {agent_id} 包含独立 .git 目录（疑似外来 Git 仓库），已跳过"
+                    "（确认强制删除请使用 --force）。"
+                )
+            continue
+
+        # 区分未注册空壳与有效 worktree
+        is_ghost_shell = False
+        dirty: set[str] = set()
+        if not dot_git.exists():
+            has_entries = any(entry.iterdir())
+            if has_entries and not force:
+                if not quiet:
+                    print(
+                        f"[跳过回收] {agent_id} 不是有效的 Git worktree 且目录非空"
+                        "（确认清理请使用 --force）。"
+                    )
+                continue
+            is_ghost_shell = True
+        elif dot_git.is_file():
+            try:
+                dirty = get_changed_files(entry)
+            except subprocess.CalledProcessError as e:
+                err_lower = (e.stderr or "").lower()
+                if "not a git repository" in err_lower or "not a .git file" in err_lower:
+                    is_ghost_shell = True
+                elif not force:
+                    if not quiet:
+                        print(
+                            f"[跳过回收] {agent_id} 隔间状态无法读取（疑似目录异常；确认清理请使用 --force）。"
+                        )
+                    continue
+
+        # 有效 worktree 的锁记录若已被 GC（max_exp is None），回退按目录 mtime 执行宽限保护
+        if max_exp is None and not is_ghost_shell and not is_foreign_repo and grace > 0 and not force:
+            try:
+                last_active = max(entry.stat().st_mtime, dot_git.stat().st_mtime)
+            except OSError:
+                last_active = now
+            inactive_for = max(0.0, now - last_active)
+            if inactive_for < grace:
+                if not quiet:
+                    print(
+                        f"[跳过回收] {agent_id} 锁记录已不在保留窗中，按目录修改时间距今 {int(inactive_for)} 秒，"
+                        f"仍在 {grace} 秒宽限期内（确认立即清理请使用 --force）。"
                     )
                 continue
 
@@ -338,18 +414,6 @@ def reap(
                 )
             continue
 
-        # 第四道核心安全闸：保护尚未提交的工作区改动
-        try:
-            dirty = get_changed_files(entry)
-        except subprocess.CalledProcessError:
-            if not force:
-                if not quiet:
-                    print(
-                        f"[跳过回收] {agent_id} 隔间状态无法读取（疑似目录异常；确认清理请使用 --force）。"
-                    )
-                continue
-            dirty = set()
-
         if dirty and not force:
             if not quiet:
                 print(
@@ -363,10 +427,18 @@ def reap(
                 print(f"[待回收] {agent_id}（锁已过期且无未保存改动，隔间：{entry}）")
             reaped.append(agent_id)
         else:
+            # 清理前二次复查，堵住快照与删除之间的 TOCTOU 窗口
+            if (
+                lock_manager.get_agent_locks(agent_id)
+                or lock_manager.get_active_merge_mutex_owner() == agent_id
+            ):
+                if not quiet:
+                    print(f"[跳过回收] {agent_id} 在清理前刚刚续约或进入合并阶段，已取消回收。")
+                continue
             if not quiet:
                 print(f"[回收] 检测到过期僵尸隔间 {agent_id}，正在清理...")
-            abort(agent_id)
-            reaped.append(agent_id)
+            if abort(agent_id, allow_foreign=force):
+                reaped.append(agent_id)
 
     if not reaped and not quiet:
         print("[回收] 未发现可回收的过期僵尸工作区。")
@@ -566,8 +638,10 @@ def finish(agent_id: str, message: str) -> bool:
     return True
 
 
-def abort(agent_id: str) -> bool:
-    """拆除隔间、清理索引、删除临时分支，且通过最外层 finally 保证清理关注与释放锁"""
+def abort(agent_id: str, allow_foreign: bool = False) -> bool:
+    """拆除隔间、清理索引、删除临时分支，且通过最外层 finally 保证清理关注与释放锁。
+    默认拒绝删除 .git 为目录的独立外来仓库（allow_foreign=True 时才允许强制清理）。
+    """
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
@@ -578,16 +652,38 @@ def abort(agent_id: str) -> bool:
         branch_name = f"agent/{agent_id}"
 
         if wt_path.exists():
-            res = run_git(
-                ["worktree", "remove", "--force", str(wt_path)],
-                cwd=repo_root,
-                check=False,
-            )
-            if res.returncode == 0:
-                print(f"[清理] 已移除工作区目录：{wt_path}")
-            else:
+            if (wt_path / ".git").is_dir() and not allow_foreign:
                 ok = False
-                print(f"[警告] 移除工作区目录失败（可能被其他程序占用）：\n{res.stderr.strip()}")
+                print(
+                    f"[警告] 检测到 {wt_path} 包含独立 .git 目录（疑似外来 Git 仓库），"
+                    "为防止误删已拒绝自动删除，请手动处理。"
+                )
+            else:
+                res = run_git(
+                    ["worktree", "remove", "--force", str(wt_path)],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    print(f"[清理] 已移除工作区目录：{wt_path}")
+                else:
+                    err_lower = (res.stderr or "").lower()
+                    if any(
+                        hint in err_lower
+                        for hint in ("not a working tree", "not a git repository", "not a .git file")
+                    ):
+                        try:
+                            if allow_foreign:
+                                _rmtree_force(wt_path)
+                            else:
+                                shutil.rmtree(wt_path)
+                            print(f"[清理] 已移除未注册残留目录：{wt_path}")
+                        except OSError as rm_err:
+                            ok = False
+                            print(f"[警告] 移除未注册残留目录失败：{rm_err}")
+                    else:
+                        ok = False
+                        print(f"[警告] 移除工作区目录失败（可能被其他程序占用）：\n{res.stderr.strip()}")
 
         run_git(["worktree", "prune"], cwd=repo_root, check=False)
 
@@ -639,7 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reap = sub.add_parser("reap", help="清理锁已过期且无未保存改动的僵尸 worktree 隔间")
     p_reap.add_argument("--dry-run", action="store_true", help="仅列出可回收的僵尸隔间，不执行删除")
-    p_reap.add_argument("--force", action="store_true", help="强制清理含未提交改动、未合并提交或未满宽限期的过期隔间")
+    p_reap.add_argument("--force", action="store_true", help="强制清理含未提交改动、未合并提交、外来仓库或未满宽限期的过期隔间")
     p_reap.add_argument(
         "--grace",
         type=int,
