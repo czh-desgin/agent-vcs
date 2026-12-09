@@ -247,10 +247,8 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
         conn.execute("BEGIN IMMEDIATE")
         now = time.time()
 
-        # 清理已过期的僵尸锁
         conn.execute("DELETE FROM locks WHERE expires_at < ?", (now,))
 
-        # 检查是否与其他 Agent 冲突
         placeholders = ",".join("?" for _ in resources)
         conflicts = conn.execute(
             f"SELECT resource, agent_id FROM locks WHERE resource IN ({placeholders}) AND agent_id != ?",
@@ -272,6 +270,32 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
         conn.execute("COMMIT")
         print(f"[成功] {agent_id} 已锁定 {resources} (租约 {ttl} 秒)")
         return True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def touch_locks(agent_id: str, min_ttl: int = 300) -> int:
+    """静默为指定 Agent 当前仍有效的锁续期（供 MCP 工具调用自动保活）。
+    不会复活已过期锁，也不会缩短剩余时间超过 min_ttl 的既有租约。
+    """
+    if min_ttl <= 0 or not AGENT_ID_PATTERN.fullmatch(agent_id):
+        return 0
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        conn.execute("DELETE FROM locks WHERE expires_at < ?", (now,))
+        cur = conn.execute(
+            "UPDATE locks SET expires_at = MAX(expires_at, ?) WHERE agent_id = ? AND expires_at >= ?",
+            (now + min_ttl, agent_id, now),
+        )
+        conn.execute("COMMIT")
+        return cur.rowcount
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")

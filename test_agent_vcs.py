@@ -1,9 +1,15 @@
+import contextlib
+import importlib.util
+import io
+import json
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -12,6 +18,7 @@ import lock_manager
 import workspace_manager
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+HAS_MCP = importlib.util.find_spec("mcp") is not None
 
 
 def _init_temp_repo(repo_dir: Path) -> None:
@@ -259,6 +266,187 @@ class ConcurrencyTests(unittest.TestCase):
             remaining_mutex = conn.execute("SELECT COUNT(*) FROM merge_mutex").fetchone()[0]
         self.assertEqual(remaining_locks, 0)
         self.assertEqual(remaining_mutex, 0)
+
+
+@unittest.skipUnless(HAS_MCP, "mcp package not installed")
+class McpServerTests(unittest.TestCase):
+    """MCP Server 封装、并发隔离、安全点注入与 stdio JSON-RPC 纯净度测试"""
+
+    def setUp(self) -> None:
+        self._orig_cwd = Path.cwd()
+        self._orig_env = os.environ.get("AGENT_VCS_REPO")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo_dir = Path(self._tmp.name)
+        _init_temp_repo(self.repo_dir)
+        os.environ["AGENT_VCS_REPO"] = str(self.repo_dir)
+
+    def tearDown(self) -> None:
+        os.chdir(self._orig_cwd)
+        if self._orig_env is None:
+            os.environ.pop("AGENT_VCS_REPO", None)
+        else:
+            os.environ["AGENT_VCS_REPO"] = self._orig_env
+        self._tmp.cleanup()
+
+    def test_mcp_tools_stdout_isolated_workflow(self) -> None:
+        import mcp_server
+
+        leaked_stdout = io.StringIO()
+        with contextlib.redirect_stdout(leaked_stdout):
+            watch_out = mcp_server.vcs_watch("agent_B", ["weapon.py"])
+            spawn_out = mcp_server.vcs_spawn("agent_A", ["weapon.py"])
+            (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+                "class Weapon:\n    def fire(self, damage: int = 10, crit: bool = True) -> str:\n        return 'ok'\n",
+                encoding="utf-8",
+            )
+            finish_out = mcp_server.vcs_finish("agent_A", "feat: mcp finish")
+            inbox_out = mcp_server.vcs_inbox("agent_B")
+            ack_out = mcp_server.vcs_ack("agent_B", ack_all=True)
+
+        self.assertEqual(leaked_stdout.getvalue(), "", "MCP 工具调用不应向真实 stdout 打印任何内容")
+        self.assertIn("已关注", watch_out)
+        self.assertIn("开房成功", spawn_out)
+        self.assertIn("交货成功", finish_out)
+        self.assertIn("Weapon.fire", inbox_out)
+        self.assertIn("已确认 1 条消息", ack_out)
+
+    def test_mcp_concurrent_calls_no_stdout_crosstalk(self) -> None:
+        """回归【9-1】：8 个线程并发调用 vcs_inspect，结果不得串台或丢失"""
+        import mcp_server
+
+        (self.repo_dir / "mod_a.py").write_text("def alpha(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.repo_dir / "mod_b.py").write_text("def beta(y: str) -> str:\n    return y\n", encoding="utf-8")
+
+        def _invoke(idx: int) -> tuple[int, str, str]:
+            kind = "A" if idx % 2 == 0 else "B"
+            target = "mod_a.py" if kind == "A" else "mod_b.py"
+            return idx, kind, mcp_server.vcs_inspect(target)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_invoke, range(8)))
+
+        for idx, kind, out in results:
+            if kind == "A":
+                self.assertIn("alpha", out, f"线程 {idx} 丢失 alpha：{out}")
+                self.assertNotIn("beta", out, f"线程 {idx} 串台到 beta：{out}")
+            else:
+                self.assertIn("beta", out, f"线程 {idx} 丢失 beta：{out}")
+                self.assertNotIn("alpha", out, f"线程 {idx} 串台到 alpha：{out}")
+
+    def test_mcp_safepoint_injection_prepends_unread_alert(self) -> None:
+        """安全点注入：存在未读变更时，任意带 agent_id 的工具调用应将提醒置顶返回"""
+        import mcp_server
+
+        mcp_server.vcs_watch("agent_B", ["weapon.py"])
+        mcp_server.vcs_spawn("agent_A", ["weapon.py"])
+        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 10, crit: bool = True) -> str:\n        return 'ok'\n",
+            encoding="utf-8",
+        )
+        mcp_server.vcs_finish("agent_A", "feat: break signature")
+
+        # agent_B 不主动查 inbox，只调 vcs_status，应被动收到置顶提醒
+        injected = mcp_server.vcs_status(agent_id="agent_B")
+        self.assertIn("[安全点提醒]", injected)
+        self.assertIn("Weapon.fire", injected)
+        self.assertLess(injected.index("[安全点提醒]"), injected.index("[数据库位置]"))
+
+        # 确认已读后，后续调用不再重复弹窗
+        mcp_server.vcs_ack("agent_B", ack_all=True)
+        clean = mcp_server.vcs_status(agent_id="agent_B")
+        self.assertNotIn("[安全点提醒]", clean)
+
+    def test_mcp_auto_renew_refreshes_lease_without_shortening(self) -> None:
+        """自动续约：工具调用自动延长短租约，但绝不缩短更长的既有租约"""
+        import mcp_server
+
+        (self.repo_dir / "other.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "other.py"], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add other"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        mcp_server.vcs_spawn("agent_short", ["weapon.py"], ttl=5)
+        mcp_server.vcs_spawn("agent_long", ["other.py"], ttl=1000)
+
+        mcp_server.vcs_status(agent_id="agent_short")
+        mcp_server.vcs_status(agent_id="agent_long")
+
+        now = time.time()
+        with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
+            short_exp = conn.execute(
+                "SELECT expires_at FROM locks WHERE agent_id = 'agent_short'"
+            ).fetchone()[0]
+            long_exp = conn.execute(
+                "SELECT expires_at FROM locks WHERE agent_id = 'agent_long'"
+            ).fetchone()[0]
+
+        self.assertGreater(short_exp - now, 200, "短租约应被自动续期至至少 300s")
+        self.assertGreater(long_exp - now, 900, "长租约不应被自动续约缩短")
+
+        mcp_server.vcs_abort("agent_short")
+        mcp_server.vcs_abort("agent_long")
+
+    def test_mcp_stdio_jsonrpc_handshake(self) -> None:
+        env = os.environ.copy()
+        env["AGENT_VCS_REPO"] = str(self.repo_dir)
+        env["PYTHONUTF8"] = "1"
+
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", str(SCRIPT_DIR / "mcp_server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "unittest", "version": "1.0"},
+                },
+            }
+            proc.stdin.write(json.dumps(init_req) + "\n")
+            proc.stdin.flush()
+
+            init_line = proc.stdout.readline()
+            init_resp = json.loads(init_line)
+            self.assertEqual(init_resp.get("id"), 1)
+            self.assertIn("result", init_resp)
+
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+            )
+            call_req = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "vcs_status", "arguments": {}},
+            }
+            proc.stdin.write(json.dumps(call_req) + "\n")
+            proc.stdin.flush()
+
+            call_resp = None
+            for _ in range(10):
+                line = proc.stdout.readline()
+                self.assertTrue(line, "MCP Server 提前关闭了 stdout")
+                parsed = json.loads(line)
+                if parsed.get("id") == 2:
+                    call_resp = parsed
+                    break
+
+            self.assertIsNotNone(call_resp)
+            self.assertIn("repo.db", json.dumps(call_resp, ensure_ascii=False))
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

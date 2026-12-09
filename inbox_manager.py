@@ -215,6 +215,40 @@ def notify_watchers(sender: str, resource: str, summary: str) -> list[str]:
         conn.close()
 
 
+def format_safepoint_banner(agent_id: str) -> str:
+    """读取指定 Agent 的未读变更并拼装为高优先级安全点提示条（无未读时返回空串，不打印 stdout）"""
+    if not lock_manager.AGENT_ID_PATTERN.fullmatch(agent_id):
+        return ""
+
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, sender, resource, summary
+            FROM inbox
+            WHERE recipient = ? AND read = 0
+            ORDER BY id ASC
+            """,
+            (agent_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return ""
+
+    lines = [
+        "============================================================",
+        f"[安全点提醒] {agent_id} 有 {len(rows)} 条未读上游变更（处理后请调用 vcs_ack 确认）：",
+    ]
+    for msg_id, sender, res, summary in rows:
+        lines.append(f"  #{msg_id} | 来自 {sender} | 文件: {res}")
+        for line in summary.splitlines():
+            lines.append(f"      {line}")
+    lines.append("============================================================")
+    return "\n".join(lines)
+
+
 def check_inbox(agent_id: str, include_read: bool = False) -> bool:
     """查看指定 Agent 的信箱（默认只看未读，传 --all 可看历史已读）"""
     if not lock_manager.validate_agent_id(agent_id):
