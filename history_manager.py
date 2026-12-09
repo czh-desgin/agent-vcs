@@ -1,0 +1,629 @@
+import argparse
+import json
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import lock_manager
+
+TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$")
+COMMIT_REF_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
+VALID_STATUSES = ("merged", "candidate", "discarded")
+DEFAULT_TASK_ID = "unassigned"
+
+
+def validate_task_id(task_id: str) -> bool:
+    """校验 Task ID 格式，防止非法控制字符破坏 Markdown / Mermaid 输出"""
+    if not TASK_ID_PATTERN.fullmatch(task_id):
+        print(
+            f"[错误] 非法的 task_id: '{task_id}'。"
+            "仅允许字母/数字开头，后续包含字母、数字、下划线、点、斜杠或短横线（最长 64 字符）。"
+        )
+        return False
+    return True
+
+
+def validate_commit_ref(ref: str, field_name: str = "commit_sha") -> bool:
+    """校验提交 SHA 或引用标识，防止空白、换行或 SQL/Mermaid 特殊字符注入"""
+    if not COMMIT_REF_PATTERN.fullmatch(ref):
+        print(
+            f"[错误] 非法的 {field_name}: '{ref}'。"
+            "仅允许字母/数字开头，后续包含字母、数字、点、下划线或短横线（最长 64 字符）。"
+        )
+        return False
+    return True
+
+
+def validate_status(status: str) -> bool:
+    if status not in VALID_STATUSES:
+        print(f"[错误] 非法状态 '{status}'，仅支持：{', '.join(VALID_STATUSES)}")
+        return False
+    return True
+
+
+def ensure_history_schema(conn: sqlite3.Connection) -> None:
+    """按需创建 task_commits 表及索引"""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_commits'"
+    ).fetchone()
+    if exists is not None:
+        return
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_commits (
+                commit_sha TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                message TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                alternative_to TEXT,
+                fixes TEXT,
+                status TEXT NOT NULL DEFAULT 'merged',
+                created_at REAL NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_task_commits_task_created
+            ON task_commits (task_id, created_at)
+        """)
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = lock_manager.get_conn()
+    ensure_history_schema(conn)
+    return conn
+
+
+def _clean_optional_ref(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def record_commit(
+    commit_sha: str,
+    agent_id: str,
+    message: str,
+    files: list[str] | None = None,
+    task_id: str | None = None,
+    alternative_to: str | None = None,
+    fixes: str | None = None,
+    status: str = "merged",
+) -> bool:
+    """将一次提交的轻量语义元数据写入 task_commits 表"""
+    sha = commit_sha.strip()
+    if not validate_commit_ref(sha, "commit_sha"):
+        return False
+    if not lock_manager.validate_agent_id(agent_id):
+        return False
+    resolved_task = (task_id or "").strip() or DEFAULT_TASK_ID
+    if not validate_task_id(resolved_task):
+        return False
+    if not validate_status(status):
+        return False
+
+    alt_ref = _clean_optional_ref(alternative_to)
+    if alt_ref is not None and not validate_commit_ref(alt_ref, "alternative_to"):
+        return False
+    fix_ref = _clean_optional_ref(fixes)
+    if fix_ref is not None and not validate_commit_ref(fix_ref, "fixes"):
+        return False
+
+    files_json = json.dumps(sorted(set(files or [])), ensure_ascii=False)
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO task_commits (
+                commit_sha, task_id, agent_id, message, files_json,
+                alternative_to, fixes, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sha,
+                resolved_task,
+                agent_id,
+                message.strip() or "(no message)",
+                files_json,
+                alt_ref,
+                fix_ref,
+                status,
+                time.time(),
+            ),
+        )
+        conn.execute("COMMIT")
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def mark_status(commit_ref: str, status: str) -> bool:
+    """按完整或前缀 SHA 更新提交状态（merged / candidate / discarded），精确前缀匹配无 LIKE 通配风险"""
+    ref = commit_ref.strip()
+    if not validate_commit_ref(ref, "commit_sha"):
+        return False
+    if not validate_status(status):
+        return False
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        matches = conn.execute(
+            "SELECT commit_sha FROM task_commits WHERE commit_sha = ? OR substr(commit_sha, 1, length(?)) = ?",
+            (ref, ref, ref),
+        ).fetchall()
+        if not matches:
+            conn.execute("ROLLBACK")
+            print(f"[错误] 未找到匹配的提交记录：{ref}")
+            return False
+        if len(matches) > 1:
+            conn.execute("ROLLBACK")
+            candidates = [m[0][:10] for m in matches[:5]]
+            print(f"[错误] 提交前缀 '{ref}' 匹配到多条记录，请提供更长前缀：{candidates}")
+            return False
+
+        full_sha = matches[0][0]
+        conn.execute(
+            "UPDATE task_commits SET status = ? WHERE commit_sha = ?",
+            (status, full_sha),
+        )
+        conn.execute("COMMIT")
+        print(f"[史官] 已将提交 {full_sha[:8]} 状态更新为：{status}")
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def fetch_commits(
+    task_id: str | None = None,
+    include_discarded: bool = False,
+) -> list[dict[str, Any]]:
+    """查询任务提交记录，按时间升序返回"""
+    conn = get_conn()
+    try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id.strip())
+        if not include_discarded:
+            clauses.append("status != 'discarded'")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT commit_sha, task_id, agent_id, message, files_json,
+                   alternative_to, fixes, status, created_at
+            FROM task_commits
+            {where}
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            files = json.loads(row[4])
+            if not isinstance(files, list):
+                files = []
+        except json.JSONDecodeError:
+            files = []
+        results.append(
+            {
+                "commit_sha": row[0],
+                "task_id": row[1],
+                "agent_id": row[2],
+                "message": row[3],
+                "files": files,
+                "alternative_to": row[5],
+                "fixes": row[6],
+                "status": row[7],
+                "created_at": row[8],
+            }
+        )
+    return results
+
+
+def _group_by_task(commits: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
+    """保持首次出现顺序将提交按 task_id 归组"""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for c in commits:
+        grouped.setdefault(c["task_id"], []).append(c)
+    return list(grouped.items())
+
+
+def list_tasks(
+    task_id: str | None = None,
+    include_discarded: bool = False,
+) -> bool:
+    """在终端打印按 Task ID 归组的提交摘要"""
+    if task_id is not None and not validate_task_id(task_id):
+        return False
+
+    commits = fetch_commits(task_id=task_id, include_discarded=include_discarded)
+    if not commits:
+        scope = f"任务 {task_id} " if task_id else "当前仓库"
+        print(f"[史官] {scope}暂无已记录的提交历史。")
+        return True
+
+    groups = _group_by_task(commits)
+    print(f"[史官] 共 {len(groups)} 个任务，{len(commits)} 条提交：")
+    for tid, items in groups:
+        agents = sorted({i["agent_id"] for i in items})
+        all_files = sorted({f for i in items for f in i["files"]})
+        print(
+            f"\n[任务 {tid}] {len(items)} 条提交 | 参与: {', '.join(agents)} | 涉及文件: {len(all_files)} 个"
+        )
+        for item in items:
+            short = item["commit_sha"][:8]
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["created_at"]))
+            tags = [item["status"]]
+            if item["alternative_to"]:
+                tags.append(f"alt:{item['alternative_to'][:8]}")
+            if item["fixes"]:
+                tags.append(f"fixes:{item['fixes'][:8]}")
+            tag_str = " | ".join(tags)
+            first_line = item["message"].splitlines()[0]
+            print(f"  - {short} [{tag_str}] ({ts}, {item['agent_id']}): {first_line}")
+    return True
+
+
+def _sanitize_mermaid_label(text: str, max_len: int = 48) -> str:
+    """转义 Mermaid 节点标签中的危险字符并限制长度"""
+    cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
+    cleaned = cleaned.replace('"', "'").replace("`", "'").replace("<", "(").replace(">", ")")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def _mermaid_node_id(prefix: str, raw: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    return f"{prefix}_{safe}"
+
+
+def _resolve_sha_node(ref: str, sha_to_node: dict[str, str]) -> str | None:
+    """支持用完整 SHA 或唯一短 SHA 前缀匹配已有 Mermaid 节点"""
+    if ref in sha_to_node:
+        return sha_to_node[ref]
+    matches = [node for sha, node in sha_to_node.items() if sha.startswith(ref)]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _get_main_repo_root() -> Path:
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "worktree", "list", "--porcelain"],
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError("当前目录不在 Git 仓库中，无法定位主工作区。")
+    blocks = res.stdout.strip().split("\n\n")
+    if blocks and blocks[0].strip():
+        for line in blocks[0].splitlines():
+            if line.startswith("worktree "):
+                return Path(line[len("worktree "):].strip()).resolve()
+    raise RuntimeError("未能从 git worktree list 中解析出主仓库路径。")
+
+
+def _git_commit_stat(commit_sha: str, repo_root: Path | None = None) -> str:
+    """按需读取单条提交的 --stat 摘要，不可用时安全返回空串"""
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "show", "--stat", "--format=", commit_sha],
+        cwd=repo_root,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ""
+    return res.stdout.strip()
+
+
+def render_mermaid(commits: list[dict[str, Any]]) -> str:
+    """将按 Task ID 归组的提交渲染为 Mermaid flowchart 图"""
+    groups = _group_by_task(commits)
+    lines = ["```mermaid", "flowchart TD"]
+
+    sha_to_node: dict[str, str] = {}
+    for idx, c in enumerate(commits, start=1):
+        sha_to_node[c["commit_sha"]] = f"C{idx}"
+
+    discarded_nodes: list[str] = []
+    candidate_nodes: list[str] = []
+
+    for g_idx, (tid, items) in enumerate(groups, start=1):
+        sg_id = _mermaid_node_id(f"T{g_idx}", tid)
+        sg_title = _sanitize_mermaid_label(f"Task: {tid}", max_len=60)
+        lines.append(f'    subgraph {sg_id}["{sg_title}"]')
+        prev_main_node: str | None = None
+        for item in items:
+            node_id = sha_to_node[item["commit_sha"]]
+            short = item["commit_sha"][:7]
+            msg = _sanitize_mermaid_label(item["message"], max_len=36)
+            status_mark = "" if item["status"] == "merged" else f" [{item['status']}]"
+            label = f"{short} ({item['agent_id']}){status_mark}: {msg}"
+            lines.append(f'        {node_id}["{label}"]')
+            if item["status"] == "discarded":
+                discarded_nodes.append(node_id)
+            elif item["status"] == "candidate":
+                candidate_nodes.append(node_id)
+
+            is_mainline = not item["alternative_to"] and item["status"] != "discarded"
+            if prev_main_node is not None and is_mainline:
+                lines.append(f"        {prev_main_node} --> {node_id}")
+            if is_mainline:
+                prev_main_node = node_id
+        lines.append("    end")
+
+    external_nodes: dict[str, str] = {}
+
+    def _get_or_create_target(ref: str) -> str:
+        existing = _resolve_sha_node(ref, sha_to_node)
+        if existing is not None:
+            return existing
+        if ref not in external_nodes:
+            ext_id = f"EXT{len(external_nodes) + 1}"
+            ext_label = _sanitize_mermaid_label(f"Ref: {ref[:12]}", max_len=32)
+            lines.append(f'    {ext_id}(["{ext_label}"])')
+            external_nodes[ref] = ext_id
+        return external_nodes[ref]
+
+    for item in commits:
+        src_node = sha_to_node[item["commit_sha"]]
+        if item["alternative_to"]:
+            dst_node = _get_or_create_target(item["alternative_to"])
+            if dst_node != src_node:
+                lines.append(f"    {src_node} -.->|alternative_to| {dst_node}")
+        if item["fixes"]:
+            dst_node = _get_or_create_target(item["fixes"])
+            if dst_node != src_node:
+                lines.append(f"    {src_node} -.->|fixes| {dst_node}")
+
+    if discarded_nodes:
+        lines.append("    classDef discarded fill:#f3f4f6,stroke:#9ca3af,color:#6b7280,stroke-dasharray: 4 4")
+        lines.append(f"    class {','.join(discarded_nodes)} discarded")
+    if candidate_nodes:
+        lines.append("    classDef candidate fill:#fef3c7,stroke:#d97706,color:#92400e")
+        lines.append(f"    class {','.join(candidate_nodes)} candidate")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def render_markdown_view(
+    task_id: str | None = None,
+    include_discarded: bool = False,
+    include_diff_stats: bool = True,
+) -> str:
+    """生成面向人类的任务聚合 Markdown 审查视图（含 Mermaid 图 + 可折叠 <details> 任务卡片）"""
+    if task_id is not None and not validate_task_id(task_id):
+        raise ValueError(f"非法的 task_id: {task_id}")
+
+    commits = fetch_commits(task_id=task_id, include_discarded=include_discarded)
+    title_scope = f"（任务 `{task_id}`）" if task_id else ""
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+    if not commits:
+        return (
+            f"# Agent-VCS 任务审查视图{title_scope}\n\n"
+            f"> 生成时间：{now_str}\n\n"
+            "当前没有可展示的任务提交记录。\n"
+        )
+
+    repo_root: Path | None = None
+    if include_diff_stats:
+        try:
+            repo_root = _get_main_repo_root()
+        except RuntimeError:
+            repo_root = None
+
+    groups = _group_by_task(commits)
+    lines = [
+        f"# Agent-VCS 任务审查视图{title_scope}",
+        "",
+        f"> 生成时间：{now_str} | 任务数：**{len(groups)}** | 提交数：**{len(commits)}**"
+        + (" | 含已淘汰备选方案" if include_discarded else " | 已折叠隐藏淘汰方案"),
+        "",
+        "## 任务依赖与演化视图（Mermaid）",
+        "",
+        render_mermaid(commits),
+        "",
+        "## 任务折叠审查卡片",
+        "",
+    ]
+
+    for tid, items in groups:
+        agents = ", ".join(sorted({i["agent_id"] for i in items}))
+        all_files = sorted({f for i in items for f in i["files"]})
+        alt_count = sum(1 for i in items if i["alternative_to"])
+        fix_count = sum(1 for i in items if i["fixes"])
+        badges = [f"{len(items)} 提交", f"Agent: {agents}", f"{len(all_files)} 文件"]
+        if alt_count:
+            badges.append(f"{alt_count} 平行探索")
+        if fix_count:
+            badges.append(f"{fix_count} 缺陷修复")
+
+        lines.append("<details>")
+        lines.append(f"<summary><strong>Task: {tid}</strong> — {' · '.join(badges)}</summary>")
+        lines.append("")
+        if all_files:
+            file_list = ", ".join(f"`{f}`" for f in all_files)
+            lines.append(f"- **涉及文件**：{file_list}")
+            lines.append("")
+
+        for item in items:
+            short = item["commit_sha"][:8]
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["created_at"]))
+            meta_parts = [f"状态: `{item['status']}`", f"Agent: `{item['agent_id']}`", f"时间: {ts}"]
+            if item["alternative_to"]:
+                meta_parts.append(f"平行探索: `alternative_to {item['alternative_to'][:8]}`")
+            if item["fixes"]:
+                meta_parts.append(f"缺陷修复: `fixes {item['fixes'][:8]}`")
+
+            msg_lines = item["message"].splitlines()
+            heading_msg = msg_lines[0].strip() if msg_lines else "(no message)"
+            lines.append(f"### `{short}` — {heading_msg}")
+            lines.append(f"- {' | '.join(meta_parts)}")
+            if len(msg_lines) > 1:
+                body_extra = " / ".join(line.strip() for line in msg_lines[1:] if line.strip())
+                if body_extra:
+                    lines.append(f"- 补充说明：{body_extra}")
+            if item["files"]:
+                lines.append(f"- 改动文件：{', '.join(f'`{f}`' for f in item['files'])}")
+
+            if include_diff_stats:
+                stat = _git_commit_stat(item["commit_sha"], repo_root=repo_root)
+                if stat:
+                    lines.append("")
+                    lines.append("```text")
+                    lines.append(stat)
+                    lines.append("```")
+            lines.append("")
+
+        lines.append("</details>")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _resolve_safe_output_path(output_path: str) -> Path:
+    """限制导出路径必须位于当前主仓库内（保留原始文件名大小写），并禁止写入 .git 或 .worktrees"""
+    cleaned = output_path.strip()
+    if not cleaned:
+        raise ValueError("输出路径不能为空。")
+
+    repo_root = _get_main_repo_root()
+    p = Path(cleaned)
+    target = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
+    try:
+        rel = target.relative_to(repo_root)
+    except ValueError as e:
+        raise ValueError(f"导出路径不在当前 Git 仓库内，已拒绝写入：{output_path}") from e
+
+    if not rel.parts or rel.parts[0].lower() in (".git", ".worktrees"):
+        raise ValueError(f"禁止导出到仓库根目录、.git 或 .worktrees 目录内：{output_path}")
+    return target
+
+
+def export_view(
+    output_path: str | None = None,
+    task_id: str | None = None,
+    include_discarded: bool = False,
+    include_diff_stats: bool = True,
+) -> str:
+    """渲染审查视图；若指定 output_path 则安全写入仓库内文件"""
+    md = render_markdown_view(
+        task_id=task_id,
+        include_discarded=include_discarded,
+        include_diff_stats=include_diff_stats,
+    )
+    if output_path:
+        target = _resolve_safe_output_path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(md, encoding="utf-8")
+        print(f"[史官] 已导出任务审查视图到：{target}")
+    return md
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Agent-VCS 史官：任务聚合元数据与审查视图生成器")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_log = sub.add_parser("log", help="按 Task ID 归组查看提交历史")
+    p_log.add_argument("--task", dest="task_id", help="仅查看指定 Task ID")
+    p_log.add_argument("--all", action="store_true", dest="include_discarded", help="包含已淘汰的备选方案")
+
+    p_view = sub.add_parser("view", help="生成或导出 Markdown + Mermaid 任务折叠审查视图")
+    p_view.add_argument("--task", dest="task_id", help="仅导出指定 Task ID")
+    p_view.add_argument("--all", action="store_true", dest="include_discarded", help="包含已淘汰的备选方案")
+    p_view.add_argument("--no-stat", action="store_true", help="跳过 git show --stat 差异统计")
+    p_view.add_argument("-o", "--output", dest="output_path", help="输出 Markdown 文件路径（限主仓库内）")
+
+    p_record = sub.add_parser("record", help="手动登记一条提交（如未合并的平行探索候选方案）")
+    p_record.add_argument("commit_sha", help="提交 SHA")
+    p_record.add_argument("agent_id", help="Agent 标识")
+    p_record.add_argument("message", help="提交说明")
+    p_record.add_argument("--task", dest="task_id", default=DEFAULT_TASK_ID, help="所属 Task ID")
+    p_record.add_argument("--alt", dest="alternative_to", help="指向平行探索对比的提交 SHA")
+    p_record.add_argument("--fixes", dest="fixes", help="指向所修复 Bug 的历史提交 SHA")
+    p_record.add_argument("--status", choices=VALID_STATUSES, default="merged", help="提交状态")
+    p_record.add_argument("--files", nargs="*", default=[], help="涉及文件列表")
+
+    p_mark = sub.add_parser("mark", help="更新提交状态（merged / candidate / discarded）")
+    p_mark.add_argument("commit_sha", help="完整或前缀提交 SHA")
+    p_mark.add_argument("status", choices=VALID_STATUSES, help="目标状态")
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        if args.cmd == "log":
+            ok = list_tasks(task_id=args.task_id, include_discarded=args.include_discarded)
+        elif args.cmd == "view":
+            md = export_view(
+                output_path=args.output_path,
+                task_id=args.task_id,
+                include_discarded=args.include_discarded,
+                include_diff_stats=not args.no_stat,
+            )
+            if not args.output_path:
+                print(md)
+            ok = True
+        elif args.cmd == "record":
+            ok = record_commit(
+                commit_sha=args.commit_sha,
+                agent_id=args.agent_id,
+                message=args.message,
+                files=args.files,
+                task_id=args.task_id,
+                alternative_to=args.alternative_to,
+                fixes=args.fixes,
+                status=args.status,
+            )
+            if ok:
+                print(f"[史官] 已登记提交 {args.commit_sha[:8]} -> Task {args.task_id} ({args.status})")
+        else:
+            ok = mark_status(args.commit_sha, args.status)
+        return 0 if ok else 1
+    except (RuntimeError, ValueError) as e:
+        print(f"[错误] {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

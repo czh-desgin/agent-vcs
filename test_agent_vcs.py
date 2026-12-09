@@ -15,6 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
+import history_manager
 import inbox_manager
 import lock_manager
 import workspace_manager
@@ -392,7 +393,7 @@ class AgentVcsIntegrationTests(unittest.TestCase):
         self.assertTrue(workspace_manager.abort("renewed_agent"))
 
     def test_status_separates_active_locks_from_retained_expired_locks(self) -> None:
-        """回归【14-5】：status 仅在活跃锁列表展示有效锁，保留窗内过期行单独汇总计数"""
+        """回归【14-5】【14-6-2】：status 仅在活跃锁列表展示有效锁，仅有过期行时不报「完全空闲」"""
         (self.repo_dir / "other.py").write_text("x = 1\n", encoding="utf-8")
         subprocess.run(["git", "add", "other.py"], cwd=self.repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "add other"], cwd=self.repo_dir, check=True, capture_output=True)
@@ -416,8 +417,134 @@ class AgentVcsIntegrationTests(unittest.TestCase):
         self.assertNotIn("other.py -> agent_old", out)
         self.assertIn("过期待清理：1 条（保留窗内）", out)
 
+        # 释放活跃锁后，仅剩保留窗内过期行：不得再说「完全空闲，无锁」
         lock_manager.unlock("agent_live")
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            lock_manager.status()
+        out2 = buf2.getvalue()
+        self.assertIn("无活跃锁", out2)
+        self.assertNotIn("完全空闲", out2)
+        self.assertIn("过期待清理：1 条（保留窗内）", out2)
+
         lock_manager.unlock("agent_old")
+
+
+class HistorianTests(unittest.TestCase):
+    """阶段四史官测试：Task ID 归组、alternative_to / fixes 语义边、淘汰过滤与安全导出"""
+
+    def setUp(self) -> None:
+        self._orig_cwd = Path.cwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo_dir = Path(self._tmp.name)
+        _init_temp_repo(self.repo_dir)
+        os.chdir(self.repo_dir)
+
+    def tearDown(self) -> None:
+        os.chdir(self._orig_cwd)
+        self._tmp.cleanup()
+
+    def test_finish_records_task_metadata_and_renders_collapsible_view(self) -> None:
+        """finish 应自动归档 task_id / fixes，并生成含 Mermaid 图和 <details> 的 Markdown 视图"""
+        self.assertTrue(workspace_manager.spawn("agent_A", ["weapon.py"]))
+        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 20) -> str:\n        return f'hit {damage}'\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            workspace_manager.finish("agent_A", 'feat: "crit" damage v1', task_id="TASK-01")
+        )
+        first_sha = workspace_manager.run_git(["rev-parse", "HEAD"], cwd=self.repo_dir).stdout.strip()
+
+        self.assertTrue(workspace_manager.spawn("agent_B", ["weapon.py"]))
+        (self.repo_dir / ".worktrees" / "agent_B" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 25) -> str:\n        return f'hit {damage}'\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            workspace_manager.finish(
+                "agent_B",
+                "fix: cap damage overflow",
+                task_id="TASK-01",
+                fixes=first_sha[:8],
+            )
+        )
+
+        commits = history_manager.fetch_commits(task_id="TASK-01")
+        self.assertEqual(len(commits), 2)
+        self.assertEqual(commits[0]["commit_sha"], first_sha)
+        self.assertEqual(commits[1]["fixes"], first_sha[:8])
+
+        md = history_manager.render_markdown_view(task_id="TASK-01")
+        self.assertIn("```mermaid", md)
+        self.assertIn("flowchart TD", md)
+        self.assertIn("-.->|fixes|", md)
+        self.assertIn("<details>", md)
+        self.assertIn("Task: TASK-01", md)
+        # 确认提交说明里的双引号已被转义，不会破坏 Mermaid 节点语法
+        self.assertNotIn('""crit""', md)
+
+    def test_alternative_candidates_discarded_filtering_and_exact_prefix_mark(self) -> None:
+        """平行探索支持标记 discarded，默认视图隐藏淘汰方案，前缀匹配不受 SQL 通配符影响"""
+        self.assertTrue(
+            history_manager.record_commit(
+                commit_sha="aaaa1111aaaa1111",
+                agent_id="agent_1",
+                message="approach A: greedy",
+                files=["algo.py"],
+                task_id="TASK-02",
+                status="merged",
+            )
+        )
+        self.assertTrue(
+            history_manager.record_commit(
+                commit_sha="bbbb2222bbbb2222",
+                agent_id="agent_2",
+                message="approach B: dp",
+                files=["algo.py"],
+                task_id="TASK-02",
+                alternative_to="aaaa1111",
+                status="candidate",
+            )
+        )
+        # 通配符字符必须被拒绝，不会误命中任意记录
+        self.assertFalse(history_manager.mark_status("____", "discarded"))
+        self.assertTrue(history_manager.mark_status("bbbb2222", "discarded"))
+
+        default_md = history_manager.render_markdown_view(
+            task_id="TASK-02", include_discarded=False, include_diff_stats=False
+        )
+        self.assertIn("approach A: greedy", default_md)
+        self.assertNotIn("approach B: dp", default_md)
+
+        full_md = history_manager.render_markdown_view(
+            task_id="TASK-02", include_discarded=True, include_diff_stats=False
+        )
+        self.assertIn("approach B: dp", full_md)
+        self.assertIn("-.->|alternative_to|", full_md)
+        self.assertIn("classDef discarded", full_md)
+
+    def test_export_view_writes_inside_repo_and_blocks_escape_or_internal_dirs(self) -> None:
+        """export_view 应保留文件名大小写导出到仓库内，并拒绝仓库外、.git 与 .worktrees 路径"""
+        history_manager.record_commit(
+            commit_sha="cccc3333cccc3333",
+            agent_id="agent_1",
+            message="init task",
+            files=["weapon.py"],
+            task_id="TASK-03",
+        )
+        history_manager.export_view(
+            output_path="docs/REVIEW.md",
+            task_id="TASK-03",
+            include_diff_stats=False,
+        )
+        exported = self.repo_dir / "docs" / "REVIEW.md"
+        self.assertTrue(exported.is_file())
+        self.assertIn("Task: TASK-03", exported.read_text(encoding="utf-8"))
+
+        for bad_path in ("../escape.md", ".git/REVIEW.md", ".worktrees/REVIEW.md"):
+            with self.assertRaises(ValueError):
+                history_manager.export_view(output_path=bad_path, include_diff_stats=False)
 
 
 class ConcurrencyTests(unittest.TestCase):
@@ -526,7 +653,7 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(holders), 1)
 
     def test_concurrent_finish_all_succeed(self) -> None:
-        """4 个进程同时 finish 应当全部成功合并、清理隔间并释放锁"""
+        """4 个进程同时 finish 应当全部成功合并、史官零丢失归档、清理隔间并释放锁"""
         for i in range(1, self.AGENTS + 1):
             agent = f"agent_{i}"
             self.assertEqual(
@@ -538,7 +665,9 @@ class ConcurrencyTests(unittest.TestCase):
             )
 
         procs = [
-            self._popen("workspace_manager.py", "finish", f"agent_{i}", f"feat: {i}")
+            self._popen(
+                "workspace_manager.py", "finish", f"agent_{i}", f"feat: {i}", "--task", "TASK-CONC"
+            )
             for i in range(1, self.AGENTS + 1)
         ]
         failures = []
@@ -552,13 +681,17 @@ class ConcurrencyTests(unittest.TestCase):
         with self._db() as conn:
             remaining_locks = conn.execute("SELECT COUNT(*) FROM locks").fetchone()[0]
             remaining_mutex = conn.execute("SELECT COUNT(*) FROM merge_mutex").fetchone()[0]
+            recorded_commits = conn.execute(
+                "SELECT COUNT(*) FROM task_commits WHERE task_id='TASK-CONC'"
+            ).fetchone()[0]
         self.assertEqual(remaining_locks, 0)
         self.assertEqual(remaining_mutex, 0)
+        self.assertEqual(recorded_commits, self.AGENTS)
 
 
 @unittest.skipUnless(HAS_MCP, "mcp package not installed")
 class McpServerTests(unittest.TestCase):
-    """MCP Server 封装、无阻塞线程路由、限长安全点注入、显式心跳与 stdio JSON-RPC 测试"""
+    """MCP Server 封装、无阻塞线程路由、限长安全点注入、显式心跳、史官视图与 stdio JSON-RPC 测试"""
 
     def setUp(self) -> None:
         self._orig_cwd = Path.cwd()
@@ -587,7 +720,7 @@ class McpServerTests(unittest.TestCase):
                 "class Weapon:\n    def fire(self, damage: int = 10, crit: bool = True) -> str:\n        return 'ok'\n",
                 encoding="utf-8",
             )
-            finish_out = mcp_server.vcs_finish("agent_A", "feat: mcp finish")
+            finish_out = mcp_server.vcs_finish("agent_A", "feat: mcp finish", task_id="TASK-MCP")
             inbox_out = mcp_server.vcs_inbox("agent_B")
             ack_out = mcp_server.vcs_ack("agent_B", ack_all=True)
 
@@ -597,6 +730,36 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("交货成功", finish_out)
         self.assertIn("Weapon.fire", inbox_out)
         self.assertIn("已确认 1 条消息", ack_out)
+
+    def test_mcp_historian_tools_workflow(self) -> None:
+        """通过 MCP vcs_finish / vcs_history / vcs_review_view / vcs_mark_commit 端到端归档并导出视图"""
+        import mcp_server
+
+        mcp_server.vcs_spawn("agent_A", ["weapon.py"])
+        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 42) -> str:\n        return 'ok'\n",
+            encoding="utf-8",
+        )
+        finish_out = mcp_server.vcs_finish("agent_A", "feat: boost weapon", task_id="TASK-99")
+        self.assertIn("TASK-99", finish_out)
+
+        hist_out = mcp_server.vcs_history(task_id="TASK-99")
+        self.assertIn("任务 TASK-99", hist_out)
+        self.assertIn("feat: boost weapon", hist_out)
+
+        inline_md = mcp_server.vcs_review_view(task_id="TASK-99")
+        self.assertIn("```mermaid", inline_md)
+        self.assertIn("Task: TASK-99", inline_md)
+
+        view_out = mcp_server.vcs_review_view(task_id="TASK-99", output_path="REVIEW.md")
+        self.assertIn("已导出任务审查视图", view_out)
+        review_file = self.repo_dir / "REVIEW.md"
+        self.assertTrue(review_file.is_file())
+        self.assertIn("Task: TASK-99", review_file.read_text(encoding="utf-8"))
+
+        sha = workspace_manager.run_git(["rev-parse", "HEAD"], cwd=self.repo_dir).stdout.strip()
+        mark_out = mcp_server.vcs_mark_commit(sha[:8], "candidate")
+        self.assertIn("candidate", mark_out)
 
     def test_mcp_concurrent_calls_no_stdout_crosstalk(self) -> None:
         """回归【9-1】：8 个线程并发调用 vcs_inspect，结果不得串台或丢失"""

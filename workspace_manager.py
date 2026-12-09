@@ -14,9 +14,9 @@ DEFAULT_REAP_GRACE_SECONDS = 600
 
 
 def _rmtree_force(path: Path) -> None:
-    """强制删除目录树（兼容 Windows 下 .git/objects 只读属性）"""
+    """强制删除目录树（兼容 Windows 下 .git/objects 只读属性与 POSIX 目录权限）"""
     def _on_error(func, target, _exc):
-        os.chmod(target, stat.S_IWRITE)
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
         func(target)
 
     if sys.version_info >= (3, 12):
@@ -119,24 +119,27 @@ def _notify_merged_changes(
     before_sha: str,
     base_branch: str,
     message: str,
-) -> None:
-    """合并完成后，对 .py 文件做 AST 接口比对，并向关注者投递变更通知"""
-    try:
-        import ast_analyzer
-        import inbox_manager
-    except ImportError as e:
-        print(f"[警告] 未启用变更通知（缺少模块：{e}）")
-        return
-
+) -> list[str]:
+    """合并完成后，对 .py 文件做 AST 接口比对并向关注者投递变更通知，返回本次变更的原始文件路径列表"""
     res = run_git(
         ["diff", "--name-status", "-z", before_sha, "HEAD"],
         cwd=repo_root,
         check=False,
     )
     if res.returncode != 0:
-        return
+        return []
 
-    for status, old_path, new_path in _parse_name_status_z(res.stdout):
+    parsed = _parse_name_status_z(res.stdout)
+    merged_files = [new_path for _, _, new_path in parsed]
+
+    try:
+        import ast_analyzer
+        import inbox_manager
+    except ImportError as e:
+        print(f"[警告] 未启用变更通知（缺少模块：{e}）")
+        return merged_files
+
+    for status, old_path, new_path in parsed:
         target_path = new_path
         if target_path.lower().endswith(".py"):
             try:
@@ -176,6 +179,61 @@ def _notify_merged_changes(
         recipients = inbox_manager.notify_watchers(agent_id, target_path, summary)
         if recipients:
             print(f"[通知] {target_path} 的变更提醒已投递给：{recipients}")
+
+    return merged_files
+
+
+def _validate_history_metadata(
+    task_id: str | None,
+    alternative_to: str | None,
+    fixes: str | None,
+) -> bool:
+    """在隔间提交前预校验史官语义参数，非法输入提前拦截"""
+    try:
+        import history_manager
+    except ImportError:
+        return True
+
+    if task_id is not None and task_id.strip():
+        if not history_manager.validate_task_id(task_id.strip()):
+            return False
+    if alternative_to is not None and alternative_to.strip():
+        if not history_manager.validate_commit_ref(alternative_to.strip(), "alternative_to"):
+            return False
+    if fixes is not None and fixes.strip():
+        if not history_manager.validate_commit_ref(fixes.strip(), "fixes"):
+            return False
+    return True
+
+
+def _record_task_history(
+    commit_sha: str,
+    agent_id: str,
+    message: str,
+    files: list[str],
+    task_id: str | None = None,
+    alternative_to: str | None = None,
+    fixes: str | None = None,
+) -> None:
+    """惰性调用 history_manager 归档本次交付的任务语义元数据（异常隔离）"""
+    try:
+        import history_manager
+    except ImportError:
+        return
+
+    resolved_task = (task_id or "").strip() or history_manager.DEFAULT_TASK_ID
+    ok = history_manager.record_commit(
+        commit_sha=commit_sha,
+        agent_id=agent_id,
+        message=message,
+        files=files,
+        task_id=resolved_task,
+        alternative_to=alternative_to,
+        fixes=fixes,
+        status="merged",
+    )
+    if ok:
+        print(f"[史官] 已归档提交 {commit_sha[:8]} -> 任务 {resolved_task}")
 
 
 def _auto_watch_dependencies(agent_id: str, wt_path: Path) -> list[str]:
@@ -284,7 +342,7 @@ def reap(
     quiet: bool = False,
     grace_seconds: int = DEFAULT_REAP_GRACE_SECONDS,
 ) -> list[str]:
-    """回收租约已过期的僵尸隔间（多层保护闸 + 删除前二次复查）：
+    """回收租约已过期的僵尸隔间（六道保护闸 + 删除前二次复查）：
     1. 持有有效锁 -> 跳过（零 Git 开销）
     2. 持有有效 merge_mutex -> 跳过
     3. 锁过期未满 grace_seconds 宽限期 -> 默认跳过（已被 GC 的有效 worktree 回退按 mtime 判宽限）
@@ -524,9 +582,17 @@ def spawn(
     return True
 
 
-def finish(agent_id: str, message: str) -> bool:
-    """安检验收 -> 隔间内提交 -> 获取合并互斥位 -> 切回主分支并合并 -> AST 通知 -> 拆隔间并解锁"""
+def finish(
+    agent_id: str,
+    message: str,
+    task_id: str | None = None,
+    alternative_to: str | None = None,
+    fixes: str | None = None,
+) -> bool:
+    """安检验收 -> 隔间内提交 -> 获取合并互斥位 -> 切回主分支并合并 -> AST 通知 & 史官归档 -> 拆隔间并解锁"""
     if not lock_manager.validate_agent_id(agent_id):
+        return False
+    if not _validate_history_metadata(task_id, alternative_to, fixes):
         return False
 
     repo_root = get_main_repo_root()
@@ -608,6 +674,7 @@ def finish(agent_id: str, message: str) -> bool:
 
         try:
             run_git_retry(["merge", "--no-edit", branch_name], cwd=repo_root)
+            after_sha = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
             print(
                 f"[交货成功] {agent_id} 的改动 {sorted(changed)} 已安全合并到 {base_branch}！"
             )
@@ -626,10 +693,27 @@ def finish(agent_id: str, message: str) -> bool:
                 )
             return False
 
+        merged_files = sorted(changed)
         try:
-            _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
+            detected = _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
+            if detected:
+                merged_files = detected
         except Exception as e:
             print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
+
+        # 史官归档（在 merge_mutex 保护内使用精确的 after_sha，异常隔离）
+        try:
+            _record_task_history(
+                commit_sha=after_sha,
+                agent_id=agent_id,
+                message=message,
+                files=merged_files,
+                task_id=task_id,
+                alternative_to=alternative_to,
+                fixes=fixes,
+            )
+        except Exception as e:
+            print(f"[警告] 史官任务元数据归档失败（不影响已完成的合并）：{e}")
     finally:
         lock_manager.release_merge_mutex(agent_id)
 
@@ -729,6 +813,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_finish = sub.add_parser("finish", help="越界安检、提交并合并回主分支")
     p_finish.add_argument("agent_id", help="Agent 标识")
     p_finish.add_argument("message", nargs="*", help="提交说明")
+    p_finish.add_argument("--task", dest="task_id", help="归属的任务 ID（如 TASK-01）")
+    p_finish.add_argument("--alt", dest="alternative_to", help="平行探索时指向对照方案的提交 SHA")
+    p_finish.add_argument("--fixes", dest="fixes", help="指向所修复 Bug 的历史提交 SHA")
 
     p_abort = sub.add_parser("abort", help="强制拆除隔间、删分支并释放锁")
     p_abort.add_argument("agent_id", help="Agent 标识")
@@ -762,7 +849,13 @@ def main() -> int:
             )
         elif cmd == "finish":
             msg = " ".join(args.message) if args.message else f"feat({args.agent_id}): task done"
-            ok = finish(args.agent_id, msg)
+            ok = finish(
+                args.agent_id,
+                msg,
+                task_id=args.task_id,
+                alternative_to=args.alternative_to,
+                fixes=args.fixes,
+            )
         elif cmd == "abort":
             ok = abort(args.agent_id)
         elif cmd == "reap":

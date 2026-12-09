@@ -454,7 +454,10 @@ def status() -> bool:
 
     print(f"[数据库位置] {db_path}")
     if not active_rows:
-        print("[状态] 当前仓库完全空闲，无锁。")
+        if expired_count > 0:
+            print("[状态] 当前仓库无活跃锁。")
+        else:
+            print("[状态] 当前仓库完全空闲，无锁。")
     else:
         print("[状态] 当前活跃锁：")
         for res, owner, exp in active_rows:

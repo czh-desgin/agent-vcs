@@ -15,6 +15,7 @@ except ModuleNotFoundError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[assignment]  # mcp 1.x
 
 import ast_analyzer  # noqa: E402
+import history_manager  # noqa: E402
 import inbox_manager  # noqa: E402
 import lock_manager  # noqa: E402
 import workspace_manager  # noqa: E402
@@ -178,14 +179,23 @@ def vcs_spawn(
 
 
 @mcp.tool()
-def vcs_finish(agent_id: str, message: str) -> str:
+def vcs_finish(
+    agent_id: str,
+    message: str,
+    task_id: str | None = None,
+    alternative_to: str | None = None,
+    fixes: str | None = None,
+) -> str:
     """对指定 Agent 的隔间执行越界修改安检、提交并合并回主分支，随后自动清理隔间与锁。
-    若改动了 .py 文件的对外接口签名，会自动向关注该文件的其他 Agent 投递变更提醒。
+    建议传入 task_id（如 TASK-01）由史官按任务归组；平行探索或修 Bug 时可选填 alternative_to / fixes。
     """
     return _capture_call(
         workspace_manager.finish,
         agent_id,
         message,
+        task_id=task_id,
+        alternative_to=alternative_to,
+        fixes=fixes,
         agent_id=agent_id,
         auto_renew=False,
         inject_inbox=True,
@@ -211,7 +221,7 @@ def vcs_reap(
     grace_seconds: int = workspace_manager.DEFAULT_REAP_GRACE_SECONDS,
 ) -> str:
     """清理锁已过期且超过宽限期的空僵尸 worktree 隔间。
-    默认跳过未满宽限期、含未提交改动或含未合并提交的隔间；force=True 才强制清理。
+    默认具备六道保护闸（有效锁、合并中、宽限期/mtime 回退、外来仓库、未合并提交、未提交改动）；force=True 才强制清理。
     """
     return _capture_call(
         workspace_manager.reap,
@@ -379,6 +389,47 @@ def vcs_inspect(file_path: str) -> str:
             print(f"  - {name}: {sig}")
 
     return _capture_call(_inspect)
+
+
+# ==================== 5. 史官：任务聚合历史与审查视图 ====================
+
+
+@mcp.tool()
+def vcs_history(
+    task_id: str | None = None,
+    include_discarded: bool = False,
+) -> str:
+    """纯只读查询：按 Task ID 归组查看提交历史（默认隐藏已淘汰的备选方案，不续约、不注入）。"""
+    return _capture_call(
+        history_manager.list_tasks,
+        task_id=task_id,
+        include_discarded=include_discarded,
+    )
+
+
+@mcp.tool()
+def vcs_review_view(
+    task_id: str | None = None,
+    include_discarded: bool = False,
+    output_path: str | None = None,
+    include_diff_stats: bool = True,
+) -> str:
+    """生成面向人类的任务聚合 Markdown 审查视图（含 Mermaid 任务关系图与 <details> 折叠卡片）。
+    不传 output_path 时直接返回完整 Markdown 文本；传入主仓库内相对路径（如 REVIEW.md）时写入文件并返回确认路径。
+    """
+    return _capture_call(
+        history_manager.export_view,
+        output_path=output_path,
+        task_id=task_id,
+        include_discarded=include_discarded,
+        include_diff_stats=include_diff_stats,
+    )
+
+
+@mcp.tool()
+def vcs_mark_commit(commit_sha: str, status: str) -> str:
+    """更新指定提交（支持唯一前缀 SHA）的状态为 merged / candidate / discarded，用于标记平行探索结果。"""
+    return _capture_call(history_manager.mark_status, commit_sha, status)
 
 
 if __name__ == "__main__":
