@@ -130,7 +130,6 @@ def _capture_call(
 
     warnings: list[str] = []
 
-    # 仅在明确允许续约的协同动作中静默保活；失败时必须显式告警，绝不静默吞错
     if agent_id and auto_renew:
         try:
             lock_manager.touch_locks(agent_id, min_ttl=_AUTO_RENEW_MIN_TTL)
@@ -140,7 +139,6 @@ def _capture_call(
                 f"[警告] 本次自动续约失败（{e}），你的锁可能即将过期，请立即手动调用 vcs_heartbeat 或 vcs_renew！"
             )
 
-    # 安全点注入（Safepoint Injection）：限长展开最新未读变更，失败写 stderr 日志
     if agent_id and inject_inbox:
         try:
             banner = inbox_manager.format_safepoint_banner(agent_id)
@@ -158,15 +156,21 @@ def _capture_call(
 
 
 @mcp.tool()
-def vcs_spawn(agent_id: str, resources: list[str], ttl: int = 300) -> str:
+def vcs_spawn(
+    agent_id: str,
+    resources: list[str],
+    ttl: int = 300,
+    auto_watch: bool = True,
+) -> str:
     """为指定 Agent 原子抢占文件锁并创建独立的 Git worktree 隔间（.worktrees/<agent_id>）。
-    修改任何文件前必须先调用此工具获取锁与独立工作区，避免多 Agent 并发冲突。
+    默认自动扫描所锁 .py 文件的本地导入依赖并加入关注列表，且自动回收已过期的纯脏僵尸隔间。
     """
     return _capture_call(
         workspace_manager.spawn,
         agent_id,
         resources,
         ttl=ttl,
+        auto_watch=auto_watch,
         agent_id=agent_id,
         auto_renew=False,
         inject_inbox=True,
@@ -197,6 +201,16 @@ def vcs_abort(agent_id: str) -> str:
         agent_id=agent_id,
         auto_renew=False,
         inject_inbox=False,
+    )
+
+
+@mcp.tool()
+def vcs_reap(dry_run: bool = False, force: bool = False) -> str:
+    """回滚并清理锁已过期的僵尸 worktree 隔间（默认跳过含未合并提交的分支，force=True 才强制清理）。"""
+    return _capture_call(
+        workspace_manager.reap,
+        dry_run=dry_run,
+        force=force,
     )
 
 

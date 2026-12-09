@@ -89,6 +89,112 @@ def extract_signatures(source: str, filename: str = "<string>") -> dict[str, str
     return signatures
 
 
+def _match_module_file(
+    base_dir: Path,
+    parts: list[str],
+    root_resolved: Path,
+) -> Path | None:
+    """尝试将模块路径段解析为仓库内的 .py 文件或包的 __init__.py"""
+    if not parts:
+        candidates = [base_dir / "__init__.py"]
+    else:
+        target = base_dir.joinpath(*parts)
+        candidates = [target.with_suffix(".py"), target / "__init__.py"]
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def extract_local_dependencies(file_path: Path, repo_root: Path) -> list[str]:
+    """解析单个 Python 文件的 import/from-import，返回其依赖的仓库内本地 .py 文件路径列表"""
+    root_resolved = repo_root.resolve()
+    file_resolved = file_path.resolve()
+    if not file_resolved.is_file():
+        return []
+
+    try:
+        tree = ast.parse(_read_text(file_resolved), filename=str(file_resolved))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return []
+
+    search_roots = [root_resolved]
+    src_dir = root_resolved / "src"
+    if src_dir.is_dir():
+        search_roots.append(src_dir)
+
+    deps: set[str] = set()
+
+    def _add_if_local(resolved: Path | None) -> None:
+        if resolved is None or resolved == file_resolved:
+            return
+        try:
+            rel = resolved.relative_to(root_resolved).as_posix()
+            deps.add(rel)
+        except ValueError:
+            pass
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = [p for p in alias.name.split(".") if p]
+                for base in search_roots:
+                    hit = _match_module_file(base, parts, root_resolved)
+                    if hit is not None:
+                        _add_if_local(hit)
+                        break
+        elif isinstance(node, ast.ImportFrom):
+            mod_parts = [p for p in (node.module or "").split(".") if p]
+            if node.level > 0:
+                base_dir = file_resolved.parent
+                escaped = False
+                for _ in range(node.level - 1):
+                    base_dir = base_dir.parent
+                    try:
+                        base_dir.relative_to(root_resolved)
+                    except ValueError:
+                        escaped = True
+                        break
+                if escaped:
+                    continue
+                candidate_bases = [base_dir]
+            else:
+                candidate_bases = search_roots
+
+            for base in candidate_bases:
+                matched_any = False
+                for alias in node.names:
+                    if alias.name == "*":
+                        hit = _match_module_file(base, mod_parts, root_resolved)
+                        if hit is not None:
+                            _add_if_local(hit)
+                            matched_any = True
+                        continue
+
+                    sub_hit = _match_module_file(
+                        base, [*mod_parts, alias.name], root_resolved
+                    )
+                    if sub_hit is not None:
+                        _add_if_local(sub_hit)
+                        matched_any = True
+                    elif mod_parts:
+                        mod_hit = _match_module_file(base, mod_parts, root_resolved)
+                        if mod_hit is not None:
+                            _add_if_local(mod_hit)
+                            matched_any = True
+
+                if matched_any:
+                    break
+
+    return sorted(deps)
+
+
 def diff_sources(
     old_source: str,
     new_source: str,
@@ -181,7 +287,7 @@ def _display_path(path: Path) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Agent-VCS Python AST 接口签名分析器")
+    parser = argparse.ArgumentParser(description="Agent-VCS Python AST 接口签名与依赖分析器")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_inspect = sub.add_parser("inspect", help="提取单个 Python 文件的接口签名")
@@ -192,6 +298,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("old_file", help="旧版本文件路径")
     p_diff.add_argument("new_file", help="新版本文件路径")
     p_diff.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    p_deps = sub.add_parser("deps", help="扫描单个 Python 文件的仓库内本地模块依赖")
+    p_deps.add_argument("file", help="Python 文件路径")
+    p_deps.add_argument("--root", default=".", help="仓库根目录（默认当前目录）")
+    p_deps.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     return parser
 
 
@@ -209,6 +320,18 @@ def main() -> int:
                 print(f"[接口清单] {_display_path(path)}（共 {len(sigs)} 项）：")
                 for name, sig in sigs.items():
                     print(f"  - {name}: {sig}")
+            return 0
+
+        if args.cmd == "deps":
+            path = Path(args.file)
+            root = Path(args.root)
+            deps = extract_local_dependencies(path, root)
+            if args.json:
+                print(json.dumps(deps, ensure_ascii=False, indent=2))
+            else:
+                print(f"[本地依赖] {_display_path(path)}（共 {len(deps)} 项）：")
+                for dep in deps:
+                    print(f"  - {dep}")
             return 0
 
         old_path = Path(args.old_file)

@@ -132,6 +132,80 @@ class AgentVcsIntegrationTests(unittest.TestCase):
         self.assertFalse(workspace_manager.finish("agent_A", "bad commit"))
         self.assertTrue(workspace_manager.abort("agent_A"))
 
+    def test_spawn_auto_watches_local_python_dependencies(self) -> None:
+        """spawn 锁定 .py 文件时，应自动订阅其导入的本地模块，无需手动 watch"""
+        pkg_dir = self.repo_dir / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "helper.py").write_text("def boost(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (pkg_dir / "player.py").write_text(
+            "import json\nfrom weapon import Weapon\nfrom . import helper\n\ndef shoot():\n    return Weapon().fire(helper.boost(5))\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add pkg"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        self.assertTrue(workspace_manager.spawn("agent_B", ["pkg/player.py"]))
+        self.assertEqual(self._watcher_count("agent_B"), 2)
+
+        self.assertTrue(workspace_manager.spawn("agent_A", ["weapon.py"]))
+        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 10, crit: bool = False) -> str:\n        return 'ok'\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(workspace_manager.finish("agent_A", "feat: add crit"))
+
+        msgs = self._unread_messages("agent_B")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("Weapon.fire", msgs[0][2])
+        self.assertTrue(workspace_manager.abort("agent_B"))
+
+    def test_reap_cleans_expired_dirty_and_protects_live_or_unmerged(self) -> None:
+        """reap 应回收过期的纯脏隔间，同时保护活跃隔间及含未合并提交的分支"""
+        (self.repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo_dir / "b.py").write_text("y = 1\n", encoding="utf-8")
+        (self.repo_dir / "c.py").write_text("z = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add abc"], cwd=self.repo_dir, check=True, capture_output=True)
+
+        # 使用充足租约完成前置建房，避免建房耗时触发 spawn 提前自动回收
+        self.assertTrue(workspace_manager.spawn("dead_dirty", ["a.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("alive_worker", ["b.py"], ttl=300))
+        self.assertTrue(workspace_manager.spawn("dead_committed", ["c.py"], ttl=300))
+
+        # dead_dirty 留下未提交脏改动
+        (self.repo_dir / ".worktrees" / "dead_dirty" / "a.py").write_text("x = 999\n", encoding="utf-8")
+        # dead_committed 留下一个未合并提交（模拟合并冲突保留现场）
+        dc_wt = self.repo_dir / ".worktrees" / "dead_committed"
+        (dc_wt / "c.py").write_text("z = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "c.py"], cwd=dc_wt, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "unmerged work"], cwd=dc_wt, check=True, capture_output=True)
+
+        # 确定性地将两个目标的锁设为已过期
+        conn = lock_manager.get_conn()
+        try:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id IN ('dead_dirty', 'dead_committed')",
+                (time.time() - 10,),
+            )
+        finally:
+            conn.close()
+
+        # 默认 reap：只清理 dead_dirty，保护 alive_worker 和 dead_committed
+        reaped = workspace_manager.reap(dry_run=False, force=False)
+        self.assertEqual(reaped, ["dead_dirty"])
+        self.assertFalse((self.repo_dir / ".worktrees" / "dead_dirty").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "alive_worker").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "dead_committed").exists())
+
+        # force=True 时才清理含未合并提交的过期隔间，但仍不碰活跃的 alive_worker
+        reaped_force = workspace_manager.reap(dry_run=False, force=True)
+        self.assertEqual(reaped_force, ["dead_committed"])
+        self.assertFalse((self.repo_dir / ".worktrees" / "dead_committed").exists())
+        self.assertTrue((self.repo_dir / ".worktrees" / "alive_worker").exists())
+
+        self.assertTrue(workspace_manager.abort("alive_worker"))
+
 
 class ConcurrencyTests(unittest.TestCase):
     """进程级并发测试：验证 SQLite 串行化与主工作区合并互斥。"""
@@ -372,7 +446,7 @@ class McpServerTests(unittest.TestCase):
 
         injected = mcp_server.vcs_heartbeat("agent_B")
         self.assertIn("[安全点提醒]", injected)
-        self.assertIn("共 6 条" if "共 6 条" in injected else "有 6 条未读上游变更", injected)
+        self.assertIn("有 6 条未读上游变更", injected)
         self.assertIn("change_6", injected)
         self.assertIn("change_5", injected)
         self.assertNotIn("change_1", injected)
@@ -394,7 +468,6 @@ class McpServerTests(unittest.TestCase):
         mcp_server.vcs_spawn("agent_short", ["weapon.py"], ttl=5)
         mcp_server.vcs_spawn("agent_long", ["other.py"], ttl=1000)
 
-        # 纯只读调用不得延长 agent_short 的 5 秒租约
         mcp_server.vcs_status()
         mcp_server.vcs_inspect("weapon.py")
         with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
@@ -403,7 +476,6 @@ class McpServerTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertLess(before_beat - time.time(), 10, "只读工具不应触发自动续约")
 
-        # 显式心跳只延长短租约，不缩短长租约
         mcp_server.vcs_heartbeat("agent_short", ttl=300)
         mcp_server.vcs_heartbeat("agent_long", ttl=300)
 
@@ -421,6 +493,22 @@ class McpServerTests(unittest.TestCase):
 
         mcp_server.vcs_abort("agent_short")
         mcp_server.vcs_abort("agent_long")
+
+    def test_mcp_reap_recovers_expired_workspace(self) -> None:
+        """通过 MCP vcs_reap 回收已过期的僵尸隔间"""
+        import mcp_server
+
+        mcp_server.vcs_spawn("ghost_agent", ["weapon.py"], ttl=300)
+        with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
+            conn.execute(
+                "UPDATE locks SET expires_at = ? WHERE agent_id = 'ghost_agent'",
+                (time.time() - 10,),
+            )
+            conn.commit()
+
+        out = mcp_server.vcs_reap()
+        self.assertIn("ghost_agent", out)
+        self.assertFalse((self.repo_dir / ".worktrees" / "ghost_agent").exists())
 
     def test_mcp_stdio_jsonrpc_handshake(self) -> None:
         env = os.environ.copy()
@@ -480,8 +568,9 @@ class McpServerTests(unittest.TestCase):
             self.assertIsNotNone(call_resp)
             self.assertIn("repo.db", json.dumps(call_resp, ensure_ascii=False))
         finally:
-            if proc.stdin:
-                proc.stdin.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
             proc.terminate()
             proc.wait(timeout=5)
 

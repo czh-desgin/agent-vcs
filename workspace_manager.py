@@ -161,6 +161,36 @@ def _notify_merged_changes(
             print(f"[通知] {target_path} 的变更提醒已投递给：{recipients}")
 
 
+def _auto_watch_dependencies(agent_id: str, wt_path: Path) -> list[str]:
+    """扫描 Agent 已锁定 .py 文件的本地 import 依赖，自动填充关注列表（异常隔离）"""
+    try:
+        import ast_analyzer
+        import inbox_manager
+    except ImportError:
+        return []
+
+    locked = lock_manager.get_agent_locks(agent_id)
+    discovered: list[str] = []
+    seen: set[str] = set()
+
+    for rel in sorted(locked):
+        if not rel.lower().endswith(".py"):
+            continue
+        target_file = wt_path / rel
+        if not target_file.is_file():
+            continue
+        for dep in ast_analyzer.extract_local_dependencies(target_file, wt_path):
+            norm_dep = lock_manager.normalize_path(dep)
+            if norm_dep in locked or norm_dep in seen:
+                continue
+            seen.add(norm_dep)
+            discovered.append(dep)
+
+    if discovered:
+        inbox_manager.watch(agent_id, discovered)
+    return discovered
+
+
 def get_main_repo_root() -> Path:
     """通过 git worktree list --porcelain 取主工作区根目录（兼容子目录、worktree 与子模块，拒绝 bare 仓库）"""
     res = run_git(["worktree", "list", "--porcelain"], check=False)
@@ -231,13 +261,92 @@ def get_changed_files(wt_path: Path) -> set[str]:
     return changed
 
 
-def spawn(agent_id: str, resources: list[str], ttl: int = 300) -> bool:
-    """校验 ID -> 清理残留 worktree 元数据 -> 检查隔间与分支 -> 原子抢锁 -> 开独立隔间"""
+def reap(dry_run: bool = False, force: bool = False, quiet: bool = False) -> list[str]:
+    """回收租约已过期的僵尸隔间：
+    - 仅处理 .worktrees/<agent_id> 中已无有效锁、且未持有合并互斥锁的隔间；
+    - 默认保护含未合并提交的分支（如合并冲突现场），传 force=True 才强制清理。
+    """
+    repo_root = get_main_repo_root()
+    wt_root = get_worktree_root(repo_root)
+    if not wt_root.exists():
+        if not quiet:
+            print("[回收] 当前没有活跃的 .worktrees 目录，无需清理。")
+        return []
+
+    base_branch = get_default_branch(repo_root)
+    merge_owner = lock_manager.get_active_merge_mutex_owner()
+    reaped: list[str] = []
+
+    for entry in sorted(wt_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        agent_id = entry.name
+        if not lock_manager.AGENT_ID_PATTERN.fullmatch(agent_id):
+            continue
+        if agent_id == merge_owner:
+            continue
+        if lock_manager.get_agent_locks(agent_id):
+            continue
+
+        branch_name = f"agent/{agent_id}"
+        commits_ahead = 0
+        br_chk = run_git(
+            ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            cwd=repo_root,
+            check=False,
+        )
+        if br_chk.returncode == 0:
+            cnt = run_git(
+                ["rev-list", "--count", f"{base_branch}..{branch_name}"],
+                cwd=repo_root,
+                check=False,
+            )
+            if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+                commits_ahead = int(cnt.stdout.strip())
+
+        if commits_ahead > 0 and not force:
+            if not quiet:
+                print(
+                    f"[跳过回收] {agent_id} 锁已过期，但分支 {branch_name} 存在 {commits_ahead} 个未合并提交"
+                    "（疑似冲突保留现场；确认丢弃请使用 --force）。"
+                )
+            continue
+
+        if dry_run:
+            if not quiet:
+                print(f"[待回收] {agent_id}（锁已过期，隔间：{entry}）")
+            reaped.append(agent_id)
+        else:
+            if not quiet:
+                print(f"[回收] 检测到过期僵尸隔间 {agent_id}，正在回滚并清理...")
+            abort(agent_id)
+            reaped.append(agent_id)
+
+    if not reaped and not quiet:
+        print("[回收] 未发现可回收的过期僵尸工作区。")
+    return reaped
+
+
+def spawn(
+    agent_id: str,
+    resources: list[str],
+    ttl: int = 300,
+    auto_watch: bool = True,
+) -> bool:
+    """校验 ID -> 清理残留与过期僵尸隔间 -> 检查隔间与分支 -> 原子抢锁 -> 开隔间 -> 自动追踪依赖"""
     if not lock_manager.validate_agent_id(agent_id):
         return False
 
     repo_root = get_main_repo_root()
     run_git(["worktree", "prune"], cwd=repo_root, check=False)
+
+    # 静默回收已过期的纯脏僵尸隔间（保护含未合并提交的分支）
+    try:
+        reaped = reap(dry_run=False, force=False, quiet=True)
+        if reaped:
+            print(f"[自动回收] 已清理过期僵尸工作区：{reaped}")
+    except Exception as e:
+        print(f"[警告] 自动检查僵尸工作区失败（继续执行 spawn）：{e}")
 
     wt_root = get_worktree_root(repo_root)
     wt_path = wt_root / agent_id
@@ -277,12 +386,21 @@ def spawn(agent_id: str, resources: list[str], ttl: int = 300) -> bool:
             f"[开房成功] {agent_id} 的独立工作区已就绪：{wt_path} "
             f"(基于 {base_branch}，分支: {branch_name})"
         )
-        return True
     except (subprocess.CalledProcessError, RuntimeError, OSError) as e:
         detail = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) else str(e)
         print(f"[错误] 创建工作区失败，正在自动回滚清理：\n{detail}")
         abort(agent_id)
         return False
+
+    if auto_watch:
+        try:
+            deps = _auto_watch_dependencies(agent_id, wt_path)
+            if deps:
+                print(f"[自动依赖] 已为 {agent_id} 自动订阅本地导入模块：{deps}")
+        except Exception as e:
+            print(f"[警告] 自动依赖扫描失败（不影响已创建的工作区）：{e}")
+
+    return True
 
 
 def finish(agent_id: str, message: str) -> bool:
@@ -349,7 +467,6 @@ def finish(agent_id: str, message: str) -> bool:
 
     base_branch = get_default_branch(repo_root)
     try:
-        # 5. 切回主分支并记录合并前提交号
         try:
             run_git_retry(["checkout", base_branch], cwd=repo_root)
             before_sha = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
@@ -368,7 +485,6 @@ def finish(agent_id: str, message: str) -> bool:
                 )
             return False
 
-        # 6. 合并回主分支（失败时无条件执行 git merge --abort 保全主干）
         try:
             run_git_retry(["merge", "--no-edit", branch_name], cwd=repo_root)
             print(
@@ -389,7 +505,6 @@ def finish(agent_id: str, message: str) -> bool:
                 )
             return False
 
-        # 7. AST 接口比对与信箱通知（异常隔离，不影响已成功的合并与清理）
         try:
             _notify_merged_changes(repo_root, agent_id, before_sha, base_branch, message)
         except Exception as e:
@@ -460,6 +575,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("agent_id", help="Agent 标识")
     p_spawn.add_argument("resources", nargs="+", help="要锁定的文件路径列表")
     p_spawn.add_argument("--ttl", type=int, default=300, help="租约秒数（默认 300）")
+    p_spawn.add_argument(
+        "--no-auto-watch",
+        action="store_true",
+        help="禁用启动时自动扫描 Python 本地导入依赖并订阅",
+    )
 
     p_finish = sub.add_parser("finish", help="越界安检、提交并合并回主分支")
     p_finish.add_argument("agent_id", help="Agent 标识")
@@ -467,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_abort = sub.add_parser("abort", help="强制拆除隔间、删分支并释放锁")
     p_abort.add_argument("agent_id", help="Agent 标识")
+
+    p_reap = sub.add_parser("reap", help="回滚并清理锁已过期的僵尸 worktree 隔间")
+    p_reap.add_argument("--dry-run", action="store_true", help="仅列出可回收的僵尸隔间，不执行删除")
+    p_reap.add_argument("--force", action="store_true", help="强制清理含未合并提交的过期隔间")
 
     sub.add_parser("list", help="列出当前活跃工作区")
     return parser
@@ -479,12 +603,20 @@ def main() -> int:
 
     try:
         if cmd == "spawn":
-            ok = spawn(args.agent_id, args.resources, ttl=args.ttl)
+            ok = spawn(
+                args.agent_id,
+                args.resources,
+                ttl=args.ttl,
+                auto_watch=not args.no_auto_watch,
+            )
         elif cmd == "finish":
             msg = " ".join(args.message) if args.message else f"feat({args.agent_id}): task done"
             ok = finish(args.agent_id, msg)
         elif cmd == "abort":
             ok = abort(args.agent_id)
+        elif cmd == "reap":
+            reap(dry_run=args.dry_run, force=args.force)
+            ok = True
         else:
             ok = list_workspaces()
         return 0 if ok else 1

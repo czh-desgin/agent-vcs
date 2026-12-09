@@ -223,6 +223,20 @@ def release_merge_mutex(agent_id: str) -> None:
         conn.close()
 
 
+def get_active_merge_mutex_owner() -> str | None:
+    """查询当前处于有效租约内的合并互斥锁持有者（用于防止 reap 误伤正在合并中的 Agent）"""
+    conn = get_conn()
+    try:
+        now = time.time()
+        row = conn.execute(
+            "SELECT agent_id FROM merge_mutex WHERE id = 1 AND expires_at >= ?",
+            (now,),
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
 def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool:
     if not validate_agent_id(agent_id):
         return False
@@ -279,7 +293,7 @@ def declare_lock(agent_id: str, raw_resources: list[str], ttl: int = 60) -> bool
 
 
 def touch_locks(agent_id: str, min_ttl: int = 300) -> int:
-    """静默为指定 Agent 当前仍有效的锁续期（供 MCP 工具调用自动保活）。
+    """静默为指定 Agent 当前仍有效的锁续期（供 MCP 心跳或信箱确认保活）。
     不会复活已过期锁，也不会缩短剩余时间超过 min_ttl 的既有租约。
     """
     if min_ttl <= 0 or not AGENT_ID_PATTERN.fullmatch(agent_id):
