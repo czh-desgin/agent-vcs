@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -270,7 +271,7 @@ class ConcurrencyTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MCP, "mcp package not installed")
 class McpServerTests(unittest.TestCase):
-    """MCP Server 封装、并发隔离、安全点注入与 stdio JSON-RPC 纯净度测试"""
+    """MCP Server 封装、无阻塞线程路由、限长安全点注入、显式心跳与 stdio JSON-RPC 测试"""
 
     def setUp(self) -> None:
         self._orig_cwd = Path.cwd()
@@ -333,31 +334,57 @@ class McpServerTests(unittest.TestCase):
                 self.assertIn("beta", out, f"线程 {idx} 丢失 beta：{out}")
                 self.assertNotIn("alpha", out, f"线程 {idx} 串台到 alpha：{out}")
 
-    def test_mcp_safepoint_injection_prepends_unread_alert(self) -> None:
-        """安全点注入：存在未读变更时，任意带 agent_id 的工具调用应将提醒置顶返回"""
+    def test_mcp_concurrent_calls_do_not_block_each_other(self) -> None:
+        """回归【10-1】：慢任务不得阻塞并发的快速工具调用，且输出彼此完全隔离"""
+        import mcp_server
+
+        started = threading.Event()
+        slow_out: list[str] = []
+
+        def _slow_job() -> None:
+            print("slow_begin")
+            started.set()
+            time.sleep(0.45)
+            print("slow_end")
+
+        t = threading.Thread(
+            target=lambda: slow_out.append(mcp_server._capture_call(_slow_job))
+        )
+        t.start()
+        self.assertTrue(started.wait(timeout=2.0))
+
+        t0 = time.monotonic()
+        fast_out = mcp_server._capture_call(lambda: print("fast_only"))
+        fast_elapsed = time.monotonic() - t0
+        t.join(timeout=3.0)
+
+        self.assertLess(fast_elapsed, 0.25, f"快速调用被慢调用串行阻塞了：{fast_elapsed:.3f}s")
+        self.assertEqual(fast_out, "fast_only")
+        self.assertEqual(slow_out[0], "slow_begin\nslow_end")
+
+    def test_mcp_safepoint_injection_and_folding(self) -> None:
+        """回归【10-3】：安全点置顶注入且超限时仅展开最新 2 条并折叠其余"""
         import mcp_server
 
         mcp_server.vcs_watch("agent_B", ["weapon.py"])
-        mcp_server.vcs_spawn("agent_A", ["weapon.py"])
-        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
-            "class Weapon:\n    def fire(self, damage: int = 10, crit: bool = True) -> str:\n        return 'ok'\n",
-            encoding="utf-8",
-        )
-        mcp_server.vcs_finish("agent_A", "feat: break signature")
+        for i in range(1, 7):
+            inbox_manager.notify_watchers("agent_A", "weapon.py", f"change_{i}")
 
-        # agent_B 不主动查 inbox，只调 vcs_status，应被动收到置顶提醒
-        injected = mcp_server.vcs_status(agent_id="agent_B")
+        injected = mcp_server.vcs_heartbeat("agent_B")
         self.assertIn("[安全点提醒]", injected)
-        self.assertIn("Weapon.fire", injected)
-        self.assertLess(injected.index("[安全点提醒]"), injected.index("[数据库位置]"))
+        self.assertIn("共 6 条" if "共 6 条" in injected else "有 6 条未读上游变更", injected)
+        self.assertIn("change_6", injected)
+        self.assertIn("change_5", injected)
+        self.assertNotIn("change_1", injected)
+        self.assertIn("另有 4 条较早变更", injected)
+        self.assertLess(injected.index("[安全点提醒]"), injected.index("[心跳]"))
 
-        # 确认已读后，后续调用不再重复弹窗
         mcp_server.vcs_ack("agent_B", ack_all=True)
-        clean = mcp_server.vcs_status(agent_id="agent_B")
+        clean = mcp_server.vcs_heartbeat("agent_B")
         self.assertNotIn("[安全点提醒]", clean)
 
-    def test_mcp_auto_renew_refreshes_lease_without_shortening(self) -> None:
-        """自动续约：工具调用自动延长短租约，但绝不缩短更长的既有租约"""
+    def test_mcp_heartbeat_extends_without_shortening_and_readonly_never_renews(self) -> None:
+        """回归【10-2】【10-4】：显式心跳只延长不缩短；纯只读工具绝不续约"""
         import mcp_server
 
         (self.repo_dir / "other.py").write_text("x = 1\n", encoding="utf-8")
@@ -367,8 +394,18 @@ class McpServerTests(unittest.TestCase):
         mcp_server.vcs_spawn("agent_short", ["weapon.py"], ttl=5)
         mcp_server.vcs_spawn("agent_long", ["other.py"], ttl=1000)
 
-        mcp_server.vcs_status(agent_id="agent_short")
-        mcp_server.vcs_status(agent_id="agent_long")
+        # 纯只读调用不得延长 agent_short 的 5 秒租约
+        mcp_server.vcs_status()
+        mcp_server.vcs_inspect("weapon.py")
+        with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
+            before_beat = conn.execute(
+                "SELECT expires_at FROM locks WHERE agent_id = 'agent_short'"
+            ).fetchone()[0]
+        self.assertLess(before_beat - time.time(), 10, "只读工具不应触发自动续约")
+
+        # 显式心跳只延长短租约，不缩短长租约
+        mcp_server.vcs_heartbeat("agent_short", ttl=300)
+        mcp_server.vcs_heartbeat("agent_long", ttl=300)
 
         now = time.time()
         with closing(sqlite3.connect(self.repo_dir / ".git" / "repo.db")) as conn:
@@ -379,8 +416,8 @@ class McpServerTests(unittest.TestCase):
                 "SELECT expires_at FROM locks WHERE agent_id = 'agent_long'"
             ).fetchone()[0]
 
-        self.assertGreater(short_exp - now, 200, "短租约应被自动续期至至少 300s")
-        self.assertGreater(long_exp - now, 900, "长租约不应被自动续约缩短")
+        self.assertGreater(short_exp - now, 200, "短租约应被心跳续期至至少 300s")
+        self.assertGreater(long_exp - now, 900, "长租约不应被心跳缩短")
 
         mcp_server.vcs_abort("agent_short")
         mcp_server.vcs_abort("agent_long")

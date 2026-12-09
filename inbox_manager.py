@@ -215,8 +215,14 @@ def notify_watchers(sender: str, resource: str, summary: str) -> list[str]:
         conn.close()
 
 
-def format_safepoint_banner(agent_id: str) -> str:
-    """读取指定 Agent 的未读变更并拼装为高优先级安全点提示条（无未读时返回空串，不打印 stdout）"""
+def format_safepoint_banner(
+    agent_id: str,
+    max_items: int = 2,
+    max_summary_lines: int = 6,
+) -> str:
+    """读取指定 Agent 的未读变更并拼装为限长的安全点提示条（无未读时返回空串，不打印 stdout）。
+    默认仅展开最新 max_items 条、每条最多 max_summary_lines 行，其余折叠为计数，控制上下文 Token 成本。
+    """
     if not lock_manager.AGENT_ID_PATTERN.fullmatch(agent_id):
         return ""
 
@@ -237,14 +243,33 @@ def format_safepoint_banner(agent_id: str) -> str:
     if not rows:
         return ""
 
+    total = len(rows)
+    shown = rows[-max_items:] if max_items > 0 and total > max_items else rows
+    hidden = rows[: total - len(shown)]
+
     lines = [
         "============================================================",
-        f"[安全点提醒] {agent_id} 有 {len(rows)} 条未读上游变更（处理后请调用 vcs_ack 确认）：",
+        f"[安全点提醒] {agent_id} 有 {total} 条未读上游变更（处理后请调用 vcs_ack 确认）：",
     ]
-    for msg_id, sender, res, summary in rows:
+    for msg_id, sender, res, summary in shown:
         lines.append(f"  #{msg_id} | 来自 {sender} | 文件: {res}")
-        for line in summary.splitlines():
+        summary_lines = summary.splitlines()
+        for line in summary_lines[:max_summary_lines]:
             lines.append(f"      {line}")
+        if len(summary_lines) > max_summary_lines:
+            omitted = len(summary_lines) - max_summary_lines
+            lines.append(f"      ...（省略 {omitted} 行，调用 vcs_inbox {agent_id} 查看完整内容）")
+
+    if hidden:
+        id_range = (
+            f"#{hidden[0][0]}"
+            if len(hidden) == 1
+            else f"#{hidden[0][0]}~#{hidden[-1][0]}"
+        )
+        lines.append(
+            f"  … 另有 {len(hidden)} 条较早变更（{id_range}），调用 vcs_inbox {agent_id} 查看完整内容"
+        )
+
     lines.append("============================================================")
     return "\n".join(lines)
 

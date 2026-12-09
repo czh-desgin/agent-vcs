@@ -1,10 +1,9 @@
-import contextlib
 import io
 import os
 import sys
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -22,16 +21,79 @@ import workspace_manager  # noqa: E402
 
 mcp = MCPServer("agent-vcs")
 
-# 保护进程级全局状态（sys.stdout / sys.stderr 重定向与 os.chdir），杜绝并发工具调用串台
-_CALL_LOCK = threading.RLock()
+_ORIG_STDERR = sys.stderr
+_STREAM_LOCK = threading.Lock()
+_CHDIR_LOCK = threading.Lock()
 _AUTO_RENEW_MIN_TTL = 300
 
 
+class _ThreadRoutedStream:
+    """按线程路由 stdout/stderr：工具调用线程写入各自的 StringIO，其它线程透传至原始流。
+    彻底消除全局串行锁，保证多 Agent 并发调用既不串台也不互相阻塞。
+    """
+
+    def __init__(self, fallback: Any) -> None:
+        self._fallback = fallback
+        self._local = threading.local()
+
+    def _target(self) -> Any:
+        buf = getattr(self._local, "buf", None)
+        return buf if buf is not None else self._fallback
+
+    def swap_buffer(self, buf: io.StringIO | None) -> io.StringIO | None:
+        prev = getattr(self._local, "buf", None)
+        self._local.buf = buf
+        return prev
+
+    def write(self, data: str) -> int:
+        return self._target().write(data)
+
+    def writelines(self, lines: Any) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fallback, name)
+
+
+def _ensure_routed_streams() -> tuple[_ThreadRoutedStream, _ThreadRoutedStream]:
+    """惰性包装当前 sys.stdout / sys.stderr，兼容测试中的 contextlib.redirect_stdout"""
+    with _STREAM_LOCK:
+        if not isinstance(sys.stdout, _ThreadRoutedStream):
+            sys.stdout = _ThreadRoutedStream(sys.stdout)  # type: ignore[assignment]
+        if not isinstance(sys.stderr, _ThreadRoutedStream):
+            sys.stderr = _ThreadRoutedStream(sys.stderr)  # type: ignore[assignment]
+        return sys.stdout, sys.stderr
+
+
+def _log_stderr(msg: str) -> None:
+    """向进程原始 stderr 打印运维告警（独立于 MCP JSON-RPC stdout 通道）"""
+    try:
+        _ORIG_STDERR.write(f"[agent-vcs-mcp] {msg}\n")
+        _ORIG_STDERR.flush()
+    except Exception:
+        pass
+
+
 def _apply_configured_repo_dir() -> None:
-    """若通过环境变量 AGENT_VCS_REPO 指定了目标仓库目录，则切换到该目录"""
+    """若通过环境变量 AGENT_VCS_REPO 指定了目标仓库目录且尚未切换，则切换到该目录"""
     repo_dir = os.environ.get("AGENT_VCS_REPO", "").strip()
-    if repo_dir:
-        os.chdir(repo_dir)
+    if not repo_dir:
+        return
+    target = Path(repo_dir).resolve()
+    try:
+        if Path.cwd().resolve() == target:
+            return
+    except OSError:
+        pass
+    with _CHDIR_LOCK:
+        try:
+            if Path.cwd().resolve() != target:
+                os.chdir(target)
+        except OSError:
+            os.chdir(target)
 
 
 def _capture_call(
@@ -42,43 +104,54 @@ def _capture_call(
     inject_inbox: bool = False,
     **kwargs: object,
 ) -> str:
-    """线程安全地拦截所有 stdout/stderr 输出，并执行自动续约与安全点信箱注入"""
-    with _CALL_LOCK:
-        buf = io.StringIO()
-        try:
-            _apply_configured_repo_dir()
-            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                result = func(*args, **kwargs)
-        except Exception as e:
-            captured = buf.getvalue().strip()
-            prefix = f"{captured}\n" if captured else ""
-            body = f"{prefix}[错误] {e}"
+    """无全局阻塞地拦截当前线程的 stdout/stderr，并按需执行受控续约与限长安全点注入"""
+    out_stream, err_stream = _ensure_routed_streams()
+    buf = io.StringIO()
+    prev_out = out_stream.swap_buffer(buf)
+    prev_err = err_stream.swap_buffer(buf)
+    try:
+        _apply_configured_repo_dir()
+        result = func(*args, **kwargs)
+    except Exception as e:
+        captured = buf.getvalue().strip()
+        prefix = f"{captured}\n" if captured else ""
+        body = f"{prefix}[错误] {e}"
+    else:
+        output = buf.getvalue().strip()
+        if output:
+            body = output
+        elif isinstance(result, bool):
+            body = "[成功] 操作完成。" if result else "[失败] 操作未完成。"
         else:
-            output = buf.getvalue().strip()
-            if output:
-                body = output
-            elif isinstance(result, bool):
-                body = "[成功] 操作完成。" if result else "[失败] 操作未完成。"
-            else:
-                body = str(result) if result is not None else "[成功] 操作完成。"
+            body = str(result) if result is not None else "[成功] 操作完成。"
+    finally:
+        out_stream.swap_buffer(prev_out)
+        err_stream.swap_buffer(prev_err)
 
-        # 工具调用自动保活：静默续期当前仍有效的锁，不缩短既有更长租约
-        if agent_id and auto_renew:
-            try:
-                lock_manager.touch_locks(agent_id, min_ttl=_AUTO_RENEW_MIN_TTL)
-            except Exception:
-                pass
+    warnings: list[str] = []
 
-        # 安全点注入（Safepoint Injection）：将高优先级未读变更强制拼接至返回结果顶部
-        if agent_id and inject_inbox:
-            try:
-                banner = inbox_manager.format_safepoint_banner(agent_id)
-                if banner:
-                    return f"{banner}\n\n{body}"
-            except Exception:
-                pass
+    # 仅在明确允许续约的协同动作中静默保活；失败时必须显式告警，绝不静默吞错
+    if agent_id and auto_renew:
+        try:
+            lock_manager.touch_locks(agent_id, min_ttl=_AUTO_RENEW_MIN_TTL)
+        except Exception as e:
+            _log_stderr(f"auto_renew 失败 (agent_id={agent_id}): {e}")
+            warnings.append(
+                f"[警告] 本次自动续约失败（{e}），你的锁可能即将过期，请立即手动调用 vcs_heartbeat 或 vcs_renew！"
+            )
 
-        return body
+    # 安全点注入（Safepoint Injection）：限长展开最新未读变更，失败写 stderr 日志
+    if agent_id and inject_inbox:
+        try:
+            banner = inbox_manager.format_safepoint_banner(agent_id)
+            if banner:
+                warnings.append(banner)
+        except Exception as e:
+            _log_stderr(f"safepoint 注入失败 (agent_id={agent_id}): {e}")
+
+    if warnings:
+        return "\n\n".join([*warnings, body])
+    return body
 
 
 # ==================== 1. 隔离工作区与交付工作流 ====================
@@ -128,17 +201,12 @@ def vcs_abort(agent_id: str) -> str:
 
 
 @mcp.tool()
-def vcs_list(agent_id: str | None = None) -> str:
-    """列出当前仓库所有活跃的 Git worktree 工作区。传入 agent_id 时自动触发锁保活与未读信箱注入。"""
-    return _capture_call(
-        workspace_manager.list_workspaces,
-        agent_id=agent_id,
-        auto_renew=True,
-        inject_inbox=True,
-    )
+def vcs_list() -> str:
+    """纯只读查询：列出当前仓库所有活跃的 Git worktree 工作区（不续约、不注入）。"""
+    return _capture_call(workspace_manager.list_workspaces)
 
 
-# ==================== 2. 细粒度文件锁管理 ====================
+# ==================== 2. 细粒度文件锁与显式心跳 ====================
 
 
 @mcp.tool()
@@ -157,11 +225,34 @@ def vcs_lock(agent_id: str, resources: list[str], ttl: int = 60) -> str:
 
 @mcp.tool()
 def vcs_renew(agent_id: str, ttl: int = 60) -> str:
-    """为指定 Agent 当前仍有效的锁延长租约时间（秒），长任务请定期调用防止锁过期被抢占。"""
+    """为指定 Agent 当前仍有效的锁重置租约时间（秒）。"""
     return _capture_call(
         lock_manager.renew,
         agent_id,
         ttl=ttl,
+        agent_id=agent_id,
+        auto_renew=False,
+        inject_inbox=True,
+    )
+
+
+@mcp.tool()
+def vcs_heartbeat(agent_id: str, ttl: int = 300) -> str:
+    """显式报活：延长指定 Agent 当前有效锁的租约（只延长不缩短），并拉取最新未读的上游变更安全点提醒。"""
+    def _beat() -> None:
+        if not lock_manager.validate_agent_id(agent_id):
+            return
+        if ttl <= 0:
+            print("[错误] 续约时间 ttl 必须大于 0。")
+            return
+        renewed = lock_manager.touch_locks(agent_id, min_ttl=ttl)
+        if renewed > 0:
+            print(f"[心跳] {agent_id} 已保活 {renewed} 把有效锁（至少延续至 {ttl} 秒后）")
+        else:
+            print(f"[心跳] {agent_id} 当前没有持有中的有效锁。")
+
+    return _capture_call(
+        _beat,
         agent_id=agent_id,
         auto_renew=False,
         inject_inbox=True,
@@ -181,14 +272,9 @@ def vcs_unlock(agent_id: str) -> str:
 
 
 @mcp.tool()
-def vcs_status(agent_id: str | None = None) -> str:
-    """查看当前仓库所有活跃文件锁及其剩余租约时间。传入 agent_id 时自动触发锁保活与未读信箱注入。"""
-    return _capture_call(
-        lock_manager.status,
-        agent_id=agent_id,
-        auto_renew=True,
-        inject_inbox=True,
-    )
+def vcs_status() -> str:
+    """纯只读查询：查看当前仓库所有活跃文件锁及其剩余租约时间（不续约、不注入）。"""
+    return _capture_call(lock_manager.status)
 
 
 # ==================== 3. 文件关注与接口变更信箱 ====================
@@ -202,7 +288,7 @@ def vcs_watch(agent_id: str, resources: list[str]) -> str:
         agent_id,
         resources,
         agent_id=agent_id,
-        auto_renew=True,
+        auto_renew=False,
         inject_inbox=True,
     )
 
@@ -220,7 +306,7 @@ def vcs_unwatch(
         resources,
         remove_all=remove_all,
         agent_id=agent_id,
-        auto_renew=True,
+        auto_renew=False,
         inject_inbox=True,
     )
 
@@ -260,8 +346,8 @@ def vcs_ack(
 
 
 @mcp.tool()
-def vcs_inspect(file_path: str, agent_id: str | None = None) -> str:
-    """提取指定 Python 文件的对外类与函数签名清单（忽略内部实现细节），便于在修改前快速了解模块契约。"""
+def vcs_inspect(file_path: str) -> str:
+    """纯只读查询：提取指定 Python 文件的对外类与函数签名清单（忽略内部实现细节，不续约、不注入）。"""
     def _inspect() -> None:
         path = Path(file_path)
         sigs = ast_analyzer.extract_signatures(
@@ -271,12 +357,7 @@ def vcs_inspect(file_path: str, agent_id: str | None = None) -> str:
         for name, sig in sigs.items():
             print(f"  - {name}: {sig}")
 
-    return _capture_call(
-        _inspect,
-        agent_id=agent_id,
-        auto_renew=True,
-        inject_inbox=True,
-    )
+    return _capture_call(_inspect)
 
 
 if __name__ == "__main__":
