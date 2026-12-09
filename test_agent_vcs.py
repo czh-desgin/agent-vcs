@@ -524,7 +524,7 @@ class HistorianTests(unittest.TestCase):
         self.assertIn("classDef discarded", full_md)
 
     def test_markdown_view_escapes_html_fences_and_mermaid_backslash(self) -> None:
-        """回归【15-1】【15-2】【15-8】：恶意的闭合标签、反引号围栏与结尾反斜杠不得破坏视图或 Mermaid"""
+        """回归【15-1】【15-2】【16-1】【16-2】【16-5】：结构防注入、围栏正文不二次转义、Mermaid 无反斜杠"""
         history_manager.record_commit(
             commit_sha="1111aaaa1111aaaa",
             agent_id="agent_A",
@@ -535,7 +535,7 @@ class HistorianTests(unittest.TestCase):
         history_manager.record_commit(
             commit_sha="2222bbbb2222bbbb",
             agent_id="agent_B",
-            message="feat: multiline\nline2 with </summary> and <script>alert(1)</script>\n````nested",
+            message="feat: multiline\n<div class='x'>body</div>\n````nested",
             files=["weapon.py"],
             task_id="TASK-INJ",
         )
@@ -548,16 +548,55 @@ class HistorianTests(unittest.TestCase):
         )
 
         md = history_manager.render_markdown_view(include_diff_stats=False)
-        self.assertEqual(md.count("<details>"), md.count("</details>"))
-        self.assertEqual(md.count("<summary>"), md.count("</summary>"))
-        self.assertEqual(md.count("<details>"), 2)
-        self.assertNotIn("<script>", md)
 
-        # Mermaid 区块内不允许任何行以未转义的反斜杠加引号结尾
-        mermaid_lines = md.split("```mermaid", 1)[1].split("```", 1)[0].splitlines()
-        for line in mermaid_lines:
-            self.assertFalse(line.rstrip().endswith('\\" ]') or line.rstrip().endswith('\\" ]'.replace(" ", "")), line)
-            self.assertFalse(line.rstrip().endswith('\\"'), line)
+        # 逐行拆出围栏外文本与围栏内代码块，并验证全部围栏严格闭合
+        outside_lines: list[str] = []
+        fenced_blocks: list[tuple[str, str]] = []
+        in_fence_len = 0
+        cur_lang = ""
+        cur_lines: list[str] = []
+        for line in md.splitlines():
+            stripped = line.lstrip()
+            if in_fence_len == 0:
+                if stripped.startswith("```"):
+                    run = len(stripped) - len(stripped.lstrip("`"))
+                    in_fence_len = run
+                    cur_lang = stripped[run:].strip()
+                    cur_lines = []
+                    continue
+                outside_lines.append(line)
+            else:
+                if stripped.startswith("`" * in_fence_len) and stripped.strip("`") == "":
+                    fenced_blocks.append((cur_lang, "\n".join(cur_lines)))
+                    in_fence_len = 0
+                    continue
+                cur_lines.append(line)
+
+        self.assertEqual(in_fence_len, 0, "存在未闭合的代码围栏")
+        outside_md = "\n".join(outside_lines)
+
+        # 1. 围栏外 HTML 结构严格配对，标题与文件名均不含裸反引号
+        self.assertEqual(outside_md.count("<details>"), 2)
+        self.assertEqual(outside_md.count("</details>"), 2)
+        self.assertEqual(outside_md.count("<summary>"), 2)
+        self.assertEqual(outside_md.count("</summary>"), 2)
+        self.assertIn("- 补充说明：", outside_md)
+        for line in outside_lines:
+            if line.startswith("### "):
+                self.assertNotIn("`", line, f"标题行不应含裸反引号：{line}")
+        self.assertIn("bad" + history_manager.BACKTICK_HTML_ENTITY + "file.py", outside_md)
+
+        # 2. Mermaid 区块完全不含反斜杠
+        mermaid_blocks = [body for lang, body in fenced_blocks if lang == "mermaid"]
+        self.assertEqual(len(mermaid_blocks), 1)
+        self.assertNotIn("\\", mermaid_blocks[0])
+
+        # 3. 围栏正文保留原始 HTML，不二次转义为实体
+        text_blocks = [body for lang, body in fenced_blocks if lang == "text"]
+        self.assertEqual(len(text_blocks), 1)
+        self.assertIn("<div class='x'>body</div>", text_blocks[0])
+        self.assertIn("````nested", text_blocks[0])
+        self.assertNotIn("&" + "lt;", text_blocks[0])
 
     def test_export_view_blocks_nested_internal_dirs_directories_and_overwrite(self) -> None:
         """回归【15-3】：拦截仓库外、嵌套 .git/.worktrees、已存在目录及非本工具产物覆盖"""
@@ -660,20 +699,23 @@ class HistorianTests(unittest.TestCase):
         self.assertEqual(int(ver[0]), history_manager.HISTORY_SCHEMA_VERSION)
 
     def test_finish_warns_clearly_when_history_recording_fails(self) -> None:
-        """回归【15-4】：史官归档抛错时合并仍成功，但输出必须显式标注「已合并但未归档」"""
+        """回归【15-4】【16-4】：史官归档抛错时输出「已合并但未归档」，且补录命令安全转义引号与换行"""
         self.assertTrue(workspace_manager.spawn("agent_A", ["weapon.py"]))
         (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
             "class Weapon:\n    def fire(self, damage: int = 30) -> str:\n        return 'ok'\n",
             encoding="utf-8",
         )
+        tricky_msg = 'feat: "quoted"\nline2'
         buf = io.StringIO()
         with mock.patch.object(history_manager, "record_commit", side_effect=RuntimeError("disk full")):
             with contextlib.redirect_stdout(buf):
-                ok = workspace_manager.finish("agent_A", "feat: tweak", task_id="TASK-ERR")
+                ok = workspace_manager.finish("agent_A", tricky_msg, task_id="TASK-ERR")
         self.assertTrue(ok)
         out = buf.getvalue()
         self.assertIn("已合并但未归档", out)
-        self.assertIn("history_manager.py record", out)
+        retry_lines = [line for line in out.splitlines() if "history_manager.py record" in line]
+        self.assertEqual(len(retry_lines), 1)
+        self.assertIn(json.dumps(tricky_msg, ensure_ascii=False), retry_lines[0])
 
 
 class ConcurrencyTests(unittest.TestCase):

@@ -13,6 +13,7 @@ import lock_manager
 
 HISTORY_SCHEMA_VERSION = 1
 VIEW_MARKER = "<!-- agent-vcs:review-view -->"
+BACKTICK_HTML_ENTITY = "&" + "#96;"
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COMMIT_REF_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 VALID_STATUSES = ("merged", "candidate", "discarded")
@@ -352,31 +353,22 @@ def list_tasks(
 def _escape_md_inline(text: str) -> str:
     """转义 Markdown 行内文本中的 HTML 特殊字符与反引号，防止破坏 <details>/<summary> 或围栏"""
     cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
-    return html.escape(cleaned, quote=False).replace("`", "`")
+    return html.escape(cleaned, quote=False).replace("`", BACKTICK_HTML_ENTITY)
 
 
 def _format_code_span(text: str) -> str:
     """使用 HTML <code> 安全包裹文件名等文本，免疫 </details> 与反引号注入"""
     cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
-    safe = html.escape(cleaned, quote=False).replace("`", "`")
+    safe = html.escape(cleaned, quote=False).replace("`", BACKTICK_HTML_ENTITY)
     return f"<code>{safe}</code>"
 
 
-def _render_fenced_block(
-    content: str,
-    lang: str = "text",
-    escape_all_html: bool = True,
-) -> list[str]:
-    """使用动态长度（至少 4 个反引号）渲染围栏代码块，并防止 HTML 闭合标签逃逸"""
-    if escape_all_html:
-        safe = html.escape(content, quote=False)
-    else:
-        # 保留 git --stat 中的 '->'，仅转义类似 HTML 标签的 '<'
-        safe = re.sub(r"<(?=[/a-zA-Z!])", "<", content)
-    runs = [len(m.group(0)) for m in re.finditer(r"`+", safe)]
+def _render_fenced_block(content: str, lang: str = "text") -> list[str]:
+    """使用动态长度（至少 4 个反引号）渲染围栏代码块，正文原样输出避免二次转义"""
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", content)]
     fence_len = max(4, (max(runs) + 1) if runs else 4)
     fence = "`" * fence_len
-    return [f"{fence}{lang}", safe, fence]
+    return [f"{fence}{lang}", content, fence]
 
 
 def _sanitize_mermaid_label(text: str, max_len: int = 48) -> str:
@@ -609,14 +601,15 @@ def render_markdown_view(
 
             extra_body = "\n".join(msg_lines[1:]).strip()
             if extra_body:
+                lines.append("- 补充说明：")
                 lines.append("")
-                lines.extend(_render_fenced_block(extra_body, lang="text", escape_all_html=True))
+                lines.extend(_render_fenced_block(extra_body, lang="text"))
 
             if include_diff_stats:
                 stat = _git_commit_stat(item["commit_sha"], repo_root=repo_root)
                 if stat:
                     lines.append("")
-                    lines.extend(_render_fenced_block(stat, lang="text", escape_all_html=False))
+                    lines.extend(_render_fenced_block(stat, lang="text"))
             lines.append("")
 
         lines.append("</details>")

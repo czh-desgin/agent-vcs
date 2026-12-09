@@ -51,7 +51,7 @@ pip install mcp
 | | `vcs_ack` | 将消息标记为已读（支持指定 `msg_ids` 或 `ack_all=True`；不触发锁续约） |
 | **契约预览** | `vcs_inspect` | 纯只读：提取指定 Python 文件的对外类与函数签名清单 |
 | **史官审查** | `vcs_history` | 纯只读：按 `Task ID` 归组查看提交历史（默认隐藏已淘汰方案） |
-| | `vcs_review_view` | 生成或导出带 Mermaid 图与 `<details>` 折叠卡片的 Markdown 审查视图 |
+| | `vcs_review_view` | 生成或导出带 Mermaid 图与 `<details>` 折叠卡片的 Markdown 审查视图；默认关闭 `include_diff_stats`，内联超过 20 条提交或 12000 字符自动降级为摘要并提示落盘，覆盖非本工具产物需传 `force=True` |
 | | `vcs_mark_commit` | 更新指定提交状态（`merged` / `candidate` / `discarded`），标记平行探索结果 |
 
 ### 4. 安全点注入（Safepoint Injection）与推荐系统指令
@@ -78,10 +78,12 @@ python workspace_manager.py abort agent_A
 python workspace_manager.py reap --dry-run
 python workspace_manager.py reap --grace 0
 
-# 4. 史官：查看按任务归组的历史 & 导出 Markdown/Mermaid 折叠审查视图
+# 4. 史官：查看按任务归组的历史、导出审查视图 & 维护状态
 python history_manager.py log
 python history_manager.py view -o REVIEW.md
+python history_manager.py view -o existing.md --force
 python history_manager.py mark bbbb2222 discarded
+python history_manager.py record a1b2c3d4 agent_A "feat: manual backfill" --task TASK-01
 
 # 5. 关注与变更信箱
 python inbox_manager.py watch agent_B src/weapon.py
@@ -119,6 +121,7 @@ python -m unittest -v
 2. **文件级锁粒度与重命名**：锁按具体文件路径精确匹配，**锁定目录名不会递归授权该目录下的子文件**；在隔间内重命名文件（`old.py` → `new.py`）会同时产生新旧两个改动路径，需事先锁定新旧两个路径才能通过越界安检。
 3. **AST 通知过滤规则**：`.py` 文件仅修改注释、排版或函数体内部实现时自动静默跳过；只有对外接口签名发生新增、删除或修改时才向关注者投递通知。非 `.py` 文件任意变动均会通知。
 4. **生命周期自动清理与保护闸**：`finish` 或 `abort` 结束后会自动清空该 Agent 的文件关注记录；`spawn` 只巡检提示过期空隔间，实际清理需显式调用 `reap` / `vcs_reap`。`.worktrees/` 下 `.git` 为目录的独立外来仓库默认被保护跳过，仅 `--force` / `force=True` 才允许强制清理。
-5. **长任务必须显式保活**：`spawn` 默认租约 300 秒，`lock` 默认 60 秒。只读与信箱类工具均不续约，保活只有显式调用 `vcs_heartbeat` / `vcs_renew`（或 `lock` / `spawn` 重新加锁）。
-6. **保留 `.worktrees/` 忽略规则**：请务必在 `.gitignore` 中保留 `.worktrees/`，防止隔离工作区被主仓库误追踪。
-7. **网络盘 / 云同步目录**：工具会自动检测 UNC 路径及 OneDrive / Dropbox / 坚果云等同步目录并关闭 SQLite WAL 模式；也可通过环境变量 `AGENT_VCS_WAL=0` 手动关闭。
+5. **史官导出保护与状态保留**：`history_manager.py view -o` / `vcs_review_view(output_path=...)` 拒绝写入仓库外及任意层级的 `.git` / `.worktrees` 目录，且默认拒绝覆盖非本工具生成的已有文件（确认覆盖需传 `--force` / `force=True`）；`record` 重复登记同一提交且不传 `--status` 时会保留既有人工标记状态，不会冲掉 `discarded` / `candidate` 结论。
+6. **长任务必须显式保活**：`spawn` 默认租约 300 秒，`lock` 默认 60 秒。只读与信箱类工具均不续约，保活只有显式调用 `vcs_heartbeat` / `vcs_renew`（或 `lock` / `spawn` 重新加锁）。
+7. **保留 `.worktrees/` 忽略规则**：请务必在 `.gitignore` 中保留 `.worktrees/`，防止隔离工作区被主仓库误追踪。
+8. **网络盘 / 云同步目录**：工具会自动检测 UNC 路径及 OneDrive / Dropbox / 坚果云等同步目录并关闭 SQLite WAL 模式；也可通过环境变量 `AGENT_VCS_WAL=0` 手动关闭。
