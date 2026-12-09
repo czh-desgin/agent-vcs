@@ -214,12 +214,12 @@ def _record_task_history(
     task_id: str | None = None,
     alternative_to: str | None = None,
     fixes: str | None = None,
-) -> None:
-    """惰性调用 history_manager 归档本次交付的任务语义元数据（异常隔离）"""
+) -> bool:
+    """惰性调用 history_manager 归档本次交付的任务语义元数据（不覆盖已有人工状态标记）"""
     try:
         import history_manager
     except ImportError:
-        return
+        return True
 
     resolved_task = (task_id or "").strip() or history_manager.DEFAULT_TASK_ID
     ok = history_manager.record_commit(
@@ -230,10 +230,11 @@ def _record_task_history(
         task_id=resolved_task,
         alternative_to=alternative_to,
         fixes=fixes,
-        status="merged",
+        status=None,
     )
     if ok:
         print(f"[史官] 已归档提交 {commit_sha[:8]} -> 任务 {resolved_task}")
+    return ok
 
 
 def _auto_watch_dependencies(agent_id: str, wt_path: Path) -> list[str]:
@@ -701,9 +702,10 @@ def finish(
         except Exception as e:
             print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
 
-        # 史官归档（在 merge_mutex 保护内使用精确的 after_sha，异常隔离）
+        # 史官归档（在 merge_mutex 保护内使用精确的 after_sha；失败时显式告知调用方如何补录）
+        retry_task = (task_id or "").strip() or "unassigned"
         try:
-            _record_task_history(
+            archived = _record_task_history(
                 commit_sha=after_sha,
                 agent_id=agent_id,
                 message=message,
@@ -712,8 +714,18 @@ def finish(
                 alternative_to=alternative_to,
                 fixes=fixes,
             )
+            if not archived:
+                print(
+                    f"[警告] 已合并但未归档：提交 {after_sha[:8]} 的史官元数据归档返回失败。\n"
+                    f"  请手动补录：python history_manager.py record {after_sha} {agent_id} "
+                    f'"{message}" --task {retry_task}'
+                )
         except Exception as e:
-            print(f"[警告] 史官任务元数据归档失败（不影响已完成的合并）：{e}")
+            print(
+                f"[警告] 已合并但未归档：提交 {after_sha[:8]} 的史官元数据归档失败（{e}）。\n"
+                f"  请手动补录：python history_manager.py record {after_sha} {agent_id} "
+                f'"{message}" --task {retry_task}'
+            )
     finally:
         lock_manager.release_merge_mutex(agent_id)
 

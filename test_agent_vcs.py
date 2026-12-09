@@ -431,7 +431,7 @@ class AgentVcsIntegrationTests(unittest.TestCase):
 
 
 class HistorianTests(unittest.TestCase):
-    """阶段四史官测试：Task ID 归组、alternative_to / fixes 语义边、淘汰过滤与安全导出"""
+    """阶段四史官测试：Task ID 归组、语义边、淘汰过滤、防注入转义与安全导出"""
 
     def setUp(self) -> None:
         self._orig_cwd = Path.cwd()
@@ -481,7 +481,6 @@ class HistorianTests(unittest.TestCase):
         self.assertIn("-.->|fixes|", md)
         self.assertIn("<details>", md)
         self.assertIn("Task: TASK-01", md)
-        # 确认提交说明里的双引号已被转义，不会破坏 Mermaid 节点语法
         self.assertNotIn('""crit""', md)
 
     def test_alternative_candidates_discarded_filtering_and_exact_prefix_mark(self) -> None:
@@ -524,8 +523,44 @@ class HistorianTests(unittest.TestCase):
         self.assertIn("-.->|alternative_to|", full_md)
         self.assertIn("classDef discarded", full_md)
 
-    def test_export_view_writes_inside_repo_and_blocks_escape_or_internal_dirs(self) -> None:
-        """export_view 应保留文件名大小写导出到仓库内，并拒绝仓库外、.git 与 .worktrees 路径"""
+    def test_markdown_view_escapes_html_fences_and_mermaid_backslash(self) -> None:
+        """回归【15-1】【15-2】【15-8】：恶意的闭合标签、反引号围栏与结尾反斜杠不得破坏视图或 Mermaid"""
+        history_manager.record_commit(
+            commit_sha="1111aaaa1111aaaa",
+            agent_id="agent_A",
+            message="feat: close card </details> here",
+            files=["evil</details>.py", "bad`file.py"],
+            task_id="TASK-INJ",
+        )
+        history_manager.record_commit(
+            commit_sha="2222bbbb2222bbbb",
+            agent_id="agent_B",
+            message="feat: multiline\nline2 with </summary> and <script>alert(1)</script>\n````nested",
+            files=["weapon.py"],
+            task_id="TASK-INJ",
+        )
+        history_manager.record_commit(
+            commit_sha="3333cccc3333cccc",
+            agent_id="agent_C",
+            message="feat: ``` evil fence and path ends with backslash\\",
+            files=["weapon.py"],
+            task_id="TASK-INJ-2",
+        )
+
+        md = history_manager.render_markdown_view(include_diff_stats=False)
+        self.assertEqual(md.count("<details>"), md.count("</details>"))
+        self.assertEqual(md.count("<summary>"), md.count("</summary>"))
+        self.assertEqual(md.count("<details>"), 2)
+        self.assertNotIn("<script>", md)
+
+        # Mermaid 区块内不允许任何行以未转义的反斜杠加引号结尾
+        mermaid_lines = md.split("```mermaid", 1)[1].split("```", 1)[0].splitlines()
+        for line in mermaid_lines:
+            self.assertFalse(line.rstrip().endswith('\\" ]') or line.rstrip().endswith('\\" ]'.replace(" ", "")), line)
+            self.assertFalse(line.rstrip().endswith('\\"'), line)
+
+    def test_export_view_blocks_nested_internal_dirs_directories_and_overwrite(self) -> None:
+        """回归【15-3】：拦截仓库外、嵌套 .git/.worktrees、已存在目录及非本工具产物覆盖"""
         history_manager.record_commit(
             commit_sha="cccc3333cccc3333",
             agent_id="agent_1",
@@ -533,6 +568,7 @@ class HistorianTests(unittest.TestCase):
             files=["weapon.py"],
             task_id="TASK-03",
         )
+        # 首次导出到新文件，及后续覆盖本工具生成的 REVIEW.md 均应成功
         history_manager.export_view(
             output_path="docs/REVIEW.md",
             task_id="TASK-03",
@@ -541,10 +577,103 @@ class HistorianTests(unittest.TestCase):
         exported = self.repo_dir / "docs" / "REVIEW.md"
         self.assertTrue(exported.is_file())
         self.assertIn("Task: TASK-03", exported.read_text(encoding="utf-8"))
+        history_manager.export_view(
+            output_path="docs/REVIEW.md",
+            task_id="TASK-03",
+            include_diff_stats=False,
+        )
 
-        for bad_path in ("../escape.md", ".git/REVIEW.md", ".worktrees/REVIEW.md"):
-            with self.assertRaises(ValueError):
+        # 仓库外、顶层/嵌套 .git 与 .worktrees、以及已存在目录全部拒绝
+        for bad_path in (
+            "../escape.md",
+            ".git/REVIEW.md",
+            ".worktrees/REVIEW.md",
+            "sub/.git/config.md",
+            "sub/.worktrees/x.md",
+            "docs",
+        ):
+            with self.assertRaises(ValueError, msg=f"应拒绝路径：{bad_path}"):
                 history_manager.export_view(output_path=bad_path, include_diff_stats=False)
+
+        # 已存在的源码文件 weapon.py 默认拒绝覆盖，force=True 才放行
+        orig_weapon = (self.repo_dir / "weapon.py").read_text(encoding="utf-8")
+        with self.assertRaises(ValueError):
+            history_manager.export_view(output_path="weapon.py", include_diff_stats=False)
+        self.assertEqual((self.repo_dir / "weapon.py").read_text(encoding="utf-8"), orig_weapon)
+
+        history_manager.export_view(output_path="weapon.py", include_diff_stats=False, force=True)
+        self.assertIn(history_manager.VIEW_MARKER, (self.repo_dir / "weapon.py").read_text(encoding="utf-8"))
+
+    def test_record_commit_preserves_manual_status_on_conflict(self) -> None:
+        """回归【15-5】：同一 SHA 重新登记且未显式传 status 时，不得冲掉人工 mark 的状态"""
+        history_manager.record_commit(
+            commit_sha="dddd4444dddd4444",
+            agent_id="agent_1",
+            message="v1",
+            files=["weapon.py"],
+            task_id="TASK-05",
+        )
+        self.assertTrue(history_manager.mark_status("dddd4444", "discarded"))
+
+        # 重新登记不传 status：保留 discarded
+        self.assertTrue(
+            history_manager.record_commit(
+                commit_sha="dddd4444dddd4444",
+                agent_id="agent_1",
+                message="v1 updated",
+                files=["weapon.py"],
+                task_id="TASK-05",
+            )
+        )
+        rows = history_manager.fetch_commits(task_id="TASK-05", include_discarded=True)
+        self.assertEqual(rows[0]["status"], "discarded")
+        self.assertEqual(rows[0]["message"], "v1 updated")
+
+        # 显式传入 status="merged" 时才更新状态
+        self.assertTrue(
+            history_manager.record_commit(
+                commit_sha="dddd4444dddd4444",
+                agent_id="agent_1",
+                message="v1 restored",
+                files=["weapon.py"],
+                task_id="TASK-05",
+                status="merged",
+            )
+        )
+        rows2 = history_manager.fetch_commits(task_id="TASK-05", include_discarded=True)
+        self.assertEqual(rows2[0]["status"], "merged")
+
+    def test_task_id_rejects_slashes_and_dotdot_and_schema_version_recorded(self) -> None:
+        """回归【15-7】：task_id 拒绝 '/' 与 '..'，并写入 history_schema_version"""
+        self.assertFalse(history_manager.validate_task_id("team/task-1"))
+        self.assertFalse(history_manager.validate_task_id("task..1"))
+        self.assertTrue(history_manager.validate_task_id("TASK-01.2"))
+
+        conn = history_manager.get_conn()
+        try:
+            ver = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'history_schema_version'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(ver)
+        self.assertEqual(int(ver[0]), history_manager.HISTORY_SCHEMA_VERSION)
+
+    def test_finish_warns_clearly_when_history_recording_fails(self) -> None:
+        """回归【15-4】：史官归档抛错时合并仍成功，但输出必须显式标注「已合并但未归档」"""
+        self.assertTrue(workspace_manager.spawn("agent_A", ["weapon.py"]))
+        (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
+            "class Weapon:\n    def fire(self, damage: int = 30) -> str:\n        return 'ok'\n",
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with mock.patch.object(history_manager, "record_commit", side_effect=RuntimeError("disk full")):
+            with contextlib.redirect_stdout(buf):
+                ok = workspace_manager.finish("agent_A", "feat: tweak", task_id="TASK-ERR")
+        self.assertTrue(ok)
+        out = buf.getvalue()
+        self.assertIn("已合并但未归档", out)
+        self.assertIn("history_manager.py record", out)
 
 
 class ConcurrencyTests(unittest.TestCase):
@@ -760,6 +889,25 @@ class McpServerTests(unittest.TestCase):
         sha = workspace_manager.run_git(["rev-parse", "HEAD"], cwd=self.repo_dir).stdout.strip()
         mark_out = mcp_server.vcs_mark_commit(sha[:8], "candidate")
         self.assertIn("candidate", mark_out)
+
+    def test_mcp_review_view_bounds_large_inline_output(self) -> None:
+        """回归【15-6】：提交数超过 MCP 内联阈值时自动降级为任务摘要并提示落盘"""
+        import mcp_server
+
+        os.chdir(self.repo_dir)
+        for i in range(25):
+            history_manager.record_commit(
+                commit_sha=f"aa{i:06d}bbbbcccc",
+                agent_id="agent_A",
+                message=f"commit #{i}",
+                files=["weapon.py"],
+                task_id="TASK-BIG",
+            )
+
+        out = mcp_server.vcs_review_view()
+        self.assertIn("超过 MCP 内联阈值", out)
+        self.assertIn('output_path="REVIEW.md"', out)
+        self.assertNotIn("```mermaid", out)
 
     def test_mcp_concurrent_calls_no_stdout_crosstalk(self) -> None:
         """回归【9-1】：8 个线程并发调用 vcs_inspect，结果不得串台或丢失"""

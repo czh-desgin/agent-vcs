@@ -1,4 +1,5 @@
 import argparse
+import html
 import json
 import re
 import sqlite3
@@ -10,18 +11,20 @@ from typing import Any
 
 import lock_manager
 
-TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$")
+HISTORY_SCHEMA_VERSION = 1
+VIEW_MARKER = "<!-- agent-vcs:review-view -->"
+TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COMMIT_REF_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 VALID_STATUSES = ("merged", "candidate", "discarded")
 DEFAULT_TASK_ID = "unassigned"
 
 
 def validate_task_id(task_id: str) -> bool:
-    """校验 Task ID 格式，防止非法控制字符破坏 Markdown / Mermaid 输出"""
-    if not TASK_ID_PATTERN.fullmatch(task_id):
+    """校验 Task ID 格式（不含路径分隔符与 '..'），防止非法字符破坏 Markdown / Mermaid 输出"""
+    if not TASK_ID_PATTERN.fullmatch(task_id) or ".." in task_id:
         print(
             f"[错误] 非法的 task_id: '{task_id}'。"
-            "仅允许字母/数字开头，后续包含字母、数字、下划线、点、斜杠或短横线（最长 64 字符）。"
+            "仅允许字母/数字开头，后续包含字母、数字、下划线、单个点或短横线（最长 64 字符，禁止 '/' 与 '..'）。"
         )
         return False
     return True
@@ -46,15 +49,25 @@ def validate_status(status: str) -> bool:
 
 
 def ensure_history_schema(conn: sqlite3.Connection) -> None:
-    """按需创建 task_commits 表及索引"""
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_commits'"
+    """按需创建 schema_meta 与 task_commits 表并记录版本号，为后续字段迁移预留入口"""
+    meta_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
     ).fetchone()
-    if exists is not None:
-        return
+    if meta_exists is not None:
+        ver_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'history_schema_version'"
+        ).fetchone()
+        if ver_row is not None and ver_row[0].isdigit() and int(ver_row[0]) >= HISTORY_SCHEMA_VERSION:
+            return
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS task_commits (
                 commit_sha TEXT PRIMARY KEY,
@@ -72,6 +85,10 @@ def ensure_history_schema(conn: sqlite3.Connection) -> None:
             CREATE INDEX IF NOT EXISTS idx_task_commits_task_created
             ON task_commits (task_id, created_at)
         """)
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('history_schema_version', ?)",
+            (str(HISTORY_SCHEMA_VERSION),),
+        )
         conn.execute("COMMIT")
     except Exception:
         if conn.in_transaction:
@@ -100,9 +117,11 @@ def record_commit(
     task_id: str | None = None,
     alternative_to: str | None = None,
     fixes: str | None = None,
-    status: str = "merged",
+    status: str | None = None,
 ) -> bool:
-    """将一次提交的轻量语义元数据写入 task_commits 表"""
+    """将一次提交的轻量语义元数据写入 task_commits 表。
+    同一 commit_sha 重复登记时：未显式传入 status 则保留既有状态（不冲掉人工 mark 结论）。
+    """
     sha = commit_sha.strip()
     if not validate_commit_ref(sha, "commit_sha"):
         return False
@@ -111,7 +130,7 @@ def record_commit(
     resolved_task = (task_id or "").strip() or DEFAULT_TASK_ID
     if not validate_task_id(resolved_task):
         return False
-    if not validate_status(status):
+    if status is not None and not validate_status(status):
         return False
 
     alt_ref = _clean_optional_ref(alternative_to)
@@ -121,30 +140,67 @@ def record_commit(
     if fix_ref is not None and not validate_commit_ref(fix_ref, "fixes"):
         return False
 
+    insert_status = status if status is not None else "merged"
     files_json = json.dumps(sorted(set(files or [])), ensure_ascii=False)
 
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO task_commits (
-                commit_sha, task_id, agent_id, message, files_json,
-                alternative_to, fixes, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                sha,
-                resolved_task,
-                agent_id,
-                message.strip() or "(no message)",
-                files_json,
-                alt_ref,
-                fix_ref,
-                status,
-                time.time(),
-            ),
-        )
+        if status is None:
+            conn.execute(
+                """
+                INSERT INTO task_commits (
+                    commit_sha, task_id, agent_id, message, files_json,
+                    alternative_to, fixes, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(commit_sha) DO UPDATE SET
+                    task_id = excluded.task_id,
+                    agent_id = excluded.agent_id,
+                    message = excluded.message,
+                    files_json = excluded.files_json,
+                    alternative_to = COALESCE(excluded.alternative_to, task_commits.alternative_to),
+                    fixes = COALESCE(excluded.fixes, task_commits.fixes)
+                """,
+                (
+                    sha,
+                    resolved_task,
+                    agent_id,
+                    message.strip() or "(no message)",
+                    files_json,
+                    alt_ref,
+                    fix_ref,
+                    insert_status,
+                    time.time(),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO task_commits (
+                    commit_sha, task_id, agent_id, message, files_json,
+                    alternative_to, fixes, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(commit_sha) DO UPDATE SET
+                    task_id = excluded.task_id,
+                    agent_id = excluded.agent_id,
+                    message = excluded.message,
+                    files_json = excluded.files_json,
+                    alternative_to = COALESCE(excluded.alternative_to, task_commits.alternative_to),
+                    fixes = COALESCE(excluded.fixes, task_commits.fixes),
+                    status = excluded.status
+                """,
+                (
+                    sha,
+                    resolved_task,
+                    agent_id,
+                    message.strip() or "(no message)",
+                    files_json,
+                    alt_ref,
+                    fix_ref,
+                    insert_status,
+                    time.time(),
+                ),
+            )
         conn.execute("COMMIT")
         return True
     except Exception:
@@ -293,13 +349,54 @@ def list_tasks(
     return True
 
 
-def _sanitize_mermaid_label(text: str, max_len: int = 48) -> str:
-    """转义 Mermaid 节点标签中的危险字符并限制长度"""
+def _escape_md_inline(text: str) -> str:
+    """转义 Markdown 行内文本中的 HTML 特殊字符与反引号，防止破坏 <details>/<summary> 或围栏"""
     cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
-    cleaned = cleaned.replace('"', "'").replace("`", "'").replace("<", "(").replace(">", ")")
+    return html.escape(cleaned, quote=False).replace("`", "`")
+
+
+def _format_code_span(text: str) -> str:
+    """使用 HTML <code> 安全包裹文件名等文本，免疫 </details> 与反引号注入"""
+    cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
+    safe = html.escape(cleaned, quote=False).replace("`", "`")
+    return f"<code>{safe}</code>"
+
+
+def _render_fenced_block(
+    content: str,
+    lang: str = "text",
+    escape_all_html: bool = True,
+) -> list[str]:
+    """使用动态长度（至少 4 个反引号）渲染围栏代码块，并防止 HTML 闭合标签逃逸"""
+    if escape_all_html:
+        safe = html.escape(content, quote=False)
+    else:
+        # 保留 git --stat 中的 '->'，仅转义类似 HTML 标签的 '<'
+        safe = re.sub(r"<(?=[/a-zA-Z!])", "<", content)
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", safe)]
+    fence_len = max(4, (max(runs) + 1) if runs else 4)
+    fence = "`" * fence_len
+    return [f"{fence}{lang}", safe, fence]
+
+
+def _sanitize_mermaid_label(text: str, max_len: int = 48) -> str:
+    """清洗并转义 Mermaid 节点标签中的危险字符（含反斜杠、引号与括号），防止解析失败"""
+    cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
+    cleaned = (
+        cleaned.replace("\\", "/")
+        .replace('"', "'")
+        .replace("`", "'")
+        .replace("<", "(")
+        .replace(">", ")")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("{", "(")
+        .replace("}", ")")
+        .replace(";", ",")
+    )
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1] + "…"
-    return cleaned
+    return cleaned.rstrip("\\").strip()
 
 
 def _mermaid_node_id(prefix: str, raw: str) -> str:
@@ -371,7 +468,7 @@ def render_mermaid(commits: list[dict[str, Any]]) -> str:
             node_id = sha_to_node[item["commit_sha"]]
             short = item["commit_sha"][:7]
             msg = _sanitize_mermaid_label(item["message"], max_len=36)
-            status_mark = "" if item["status"] == "merged" else f" [{item['status']}]"
+            status_mark = "" if item["status"] == "merged" else f" ({item['status']})"
             label = f"{short} ({item['agent_id']}){status_mark}: {msg}"
             lines.append(f'        {node_id}["{label}"]')
             if item["status"] == "discarded":
@@ -431,12 +528,13 @@ def render_markdown_view(
         raise ValueError(f"非法的 task_id: {task_id}")
 
     commits = fetch_commits(task_id=task_id, include_discarded=include_discarded)
-    title_scope = f"（任务 `{task_id}`）" if task_id else ""
+    title_scope = f"（任务 {_format_code_span(task_id)}）" if task_id else ""
     now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
     if not commits:
         return (
-            f"# Agent-VCS 任务审查视图{title_scope}\n\n"
+            f"# Agent-VCS 任务审查视图{title_scope}\n"
+            f"{VIEW_MARKER}\n\n"
             f"> 生成时间：{now_str}\n\n"
             "当前没有可展示的任务提交记录。\n"
         )
@@ -451,6 +549,7 @@ def render_markdown_view(
     groups = _group_by_task(commits)
     lines = [
         f"# Agent-VCS 任务审查视图{title_scope}",
+        VIEW_MARKER,
         "",
         f"> 生成时间：{now_str} | 任务数：**{len(groups)}** | 提交数：**{len(commits)}**"
         + (" | 含已淘汰备选方案" if include_discarded else " | 已折叠隐藏淘汰方案"),
@@ -464,7 +563,8 @@ def render_markdown_view(
     ]
 
     for tid, items in groups:
-        agents = ", ".join(sorted({i["agent_id"] for i in items}))
+        safe_tid = _escape_md_inline(tid)
+        agents = ", ".join(_escape_md_inline(a) for a in sorted({i["agent_id"] for i in items}))
         all_files = sorted({f for i in items for f in i["files"]})
         alt_count = sum(1 for i in items if i["alternative_to"])
         fix_count = sum(1 for i in items if i["fixes"])
@@ -475,40 +575,48 @@ def render_markdown_view(
             badges.append(f"{fix_count} 缺陷修复")
 
         lines.append("<details>")
-        lines.append(f"<summary><strong>Task: {tid}</strong> — {' · '.join(badges)}</summary>")
+        lines.append(f"<summary><strong>Task: {safe_tid}</strong> — {' · '.join(badges)}</summary>")
         lines.append("")
         if all_files:
-            file_list = ", ".join(f"`{f}`" for f in all_files)
+            file_list = ", ".join(_format_code_span(f) for f in all_files)
             lines.append(f"- **涉及文件**：{file_list}")
             lines.append("")
 
         for item in items:
-            short = item["commit_sha"][:8]
+            short = _escape_md_inline(item["commit_sha"][:8])
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["created_at"]))
-            meta_parts = [f"状态: `{item['status']}`", f"Agent: `{item['agent_id']}`", f"时间: {ts}"]
+            meta_parts = [
+                f"状态: {_format_code_span(item['status'])}",
+                f"Agent: {_format_code_span(item['agent_id'])}",
+                f"时间: {ts}",
+            ]
             if item["alternative_to"]:
-                meta_parts.append(f"平行探索: `alternative_to {item['alternative_to'][:8]}`")
+                meta_parts.append(
+                    f"平行探索: {_format_code_span('alternative_to ' + item['alternative_to'][:8])}"
+                )
             if item["fixes"]:
-                meta_parts.append(f"缺陷修复: `fixes {item['fixes'][:8]}`")
+                meta_parts.append(
+                    f"缺陷修复: {_format_code_span('fixes ' + item['fixes'][:8])}"
+                )
 
             msg_lines = item["message"].splitlines()
-            heading_msg = msg_lines[0].strip() if msg_lines else "(no message)"
-            lines.append(f"### `{short}` — {heading_msg}")
+            heading_raw = msg_lines[0].strip() if msg_lines else "(no message)"
+            heading_safe = _escape_md_inline(heading_raw) or "(no message)"
+            lines.append(f"### <code>{short}</code> — {heading_safe}")
             lines.append(f"- {' | '.join(meta_parts)}")
-            if len(msg_lines) > 1:
-                body_extra = " / ".join(line.strip() for line in msg_lines[1:] if line.strip())
-                if body_extra:
-                    lines.append(f"- 补充说明：{body_extra}")
             if item["files"]:
-                lines.append(f"- 改动文件：{', '.join(f'`{f}`' for f in item['files'])}")
+                lines.append(f"- 改动文件：{', '.join(_format_code_span(f) for f in item['files'])}")
+
+            extra_body = "\n".join(msg_lines[1:]).strip()
+            if extra_body:
+                lines.append("")
+                lines.extend(_render_fenced_block(extra_body, lang="text", escape_all_html=True))
 
             if include_diff_stats:
                 stat = _git_commit_stat(item["commit_sha"], repo_root=repo_root)
                 if stat:
                     lines.append("")
-                    lines.append("```text")
-                    lines.append(stat)
-                    lines.append("```")
+                    lines.extend(_render_fenced_block(stat, lang="text", escape_all_html=False))
             lines.append("")
 
         lines.append("</details>")
@@ -518,7 +626,7 @@ def render_markdown_view(
 
 
 def _resolve_safe_output_path(output_path: str) -> Path:
-    """限制导出路径必须位于当前主仓库内（保留原始文件名大小写），并禁止写入 .git 或 .worktrees"""
+    """限制导出路径必须位于当前主仓库内（保留原始文件名大小写），拦截任意层级的 .git / .worktrees 与目录"""
     cleaned = output_path.strip()
     if not cleaned:
         raise ValueError("输出路径不能为空。")
@@ -531,9 +639,23 @@ def _resolve_safe_output_path(output_path: str) -> Path:
     except ValueError as e:
         raise ValueError(f"导出路径不在当前 Git 仓库内，已拒绝写入：{output_path}") from e
 
-    if not rel.parts or rel.parts[0].lower() in (".git", ".worktrees"):
-        raise ValueError(f"禁止导出到仓库根目录、.git 或 .worktrees 目录内：{output_path}")
+    if not rel.parts:
+        raise ValueError(f"导出路径不能指向仓库根目录：{output_path}")
+    if any(part.lower() in (".git", ".worktrees") for part in rel.parts):
+        raise ValueError(f"禁止导出到任何 .git 或 .worktrees 目录内：{output_path}")
+    if target.exists() and target.is_dir():
+        raise ValueError(f"导出路径是一个已存在的目录，请指定具体文件名：{output_path}")
     return target
+
+
+def _is_generated_review_file(path: Path) -> bool:
+    """检查已有文件是否包含本工具的视图标记，防止静默覆盖源码或手工文档"""
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(512)
+        return VIEW_MARKER in head
+    except OSError:
+        return False
 
 
 def export_view(
@@ -541,8 +663,9 @@ def export_view(
     task_id: str | None = None,
     include_discarded: bool = False,
     include_diff_stats: bool = True,
+    force: bool = False,
 ) -> str:
-    """渲染审查视图；若指定 output_path 则安全写入仓库内文件"""
+    """渲染审查视图；若指定 output_path 则安全写入仓库内文件（默认禁止覆盖非本工具产物）"""
     md = render_markdown_view(
         task_id=task_id,
         include_discarded=include_discarded,
@@ -550,6 +673,11 @@ def export_view(
     )
     if output_path:
         target = _resolve_safe_output_path(output_path)
+        if target.exists() and not force and not _is_generated_review_file(target):
+            raise ValueError(
+                f"目标文件已存在且不是 agent-vcs 生成的审查视图，已拒绝覆盖：{output_path}"
+                "（确认覆盖请传 --force / force=True）。"
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(md, encoding="utf-8")
         print(f"[史官] 已导出任务审查视图到：{target}")
@@ -569,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("--all", action="store_true", dest="include_discarded", help="包含已淘汰的备选方案")
     p_view.add_argument("--no-stat", action="store_true", help="跳过 git show --stat 差异统计")
     p_view.add_argument("-o", "--output", dest="output_path", help="输出 Markdown 文件路径（限主仓库内）")
+    p_view.add_argument("--force", action="store_true", help="允许覆盖非本工具生成的已有文件")
 
     p_record = sub.add_parser("record", help="手动登记一条提交（如未合并的平行探索候选方案）")
     p_record.add_argument("commit_sha", help="提交 SHA")
@@ -577,7 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--task", dest="task_id", default=DEFAULT_TASK_ID, help="所属 Task ID")
     p_record.add_argument("--alt", dest="alternative_to", help="指向平行探索对比的提交 SHA")
     p_record.add_argument("--fixes", dest="fixes", help="指向所修复 Bug 的历史提交 SHA")
-    p_record.add_argument("--status", choices=VALID_STATUSES, default="merged", help="提交状态")
+    p_record.add_argument("--status", choices=VALID_STATUSES, default=None, help="提交状态（不填时新记录默认 merged，更新时保留已有状态）")
     p_record.add_argument("--files", nargs="*", default=[], help="涉及文件列表")
 
     p_mark = sub.add_parser("mark", help="更新提交状态（merged / candidate / discarded）")
@@ -600,6 +729,7 @@ def main() -> int:
                 task_id=args.task_id,
                 include_discarded=args.include_discarded,
                 include_diff_stats=not args.no_stat,
+                force=args.force,
             )
             if not args.output_path:
                 print(md)
@@ -616,7 +746,8 @@ def main() -> int:
                 status=args.status,
             )
             if ok:
-                print(f"[史官] 已登记提交 {args.commit_sha[:8]} -> Task {args.task_id} ({args.status})")
+                status_label = args.status or "merged/保留原状态"
+                print(f"[史官] 已登记提交 {args.commit_sha[:8]} -> Task {args.task_id} ({status_label})")
         else:
             ok = mark_status(args.commit_sha, args.status)
         return 0 if ok else 1

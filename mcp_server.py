@@ -26,6 +26,8 @@ _ORIG_STDERR = sys.stderr
 _STREAM_LOCK = threading.Lock()
 _CHDIR_LOCK = threading.Lock()
 _AUTO_RENEW_MIN_TTL = 300
+_MCP_MAX_INLINE_COMMITS = 20
+_MCP_MAX_INLINE_CHARS = 12000
 
 
 class _ThreadRoutedStream:
@@ -412,18 +414,60 @@ def vcs_review_view(
     task_id: str | None = None,
     include_discarded: bool = False,
     output_path: str | None = None,
-    include_diff_stats: bool = True,
+    include_diff_stats: bool = False,
+    force: bool = False,
 ) -> str:
     """生成面向人类的任务聚合 Markdown 审查视图（含 Mermaid 任务关系图与 <details> 折叠卡片）。
-    不传 output_path 时直接返回完整 Markdown 文本；传入主仓库内相对路径（如 REVIEW.md）时写入文件并返回确认路径。
+    默认关闭逐条 git --stat 以节省延迟；不传 output_path 且超过内联阈值时自动降级为摘要并提示落盘。
+    传入主仓库内相对路径 output_path（如 REVIEW.md）时写入文件；覆盖非本工具产物需传 force=True。
     """
-    return _capture_call(
-        history_manager.export_view,
-        output_path=output_path,
-        task_id=task_id,
-        include_discarded=include_discarded,
-        include_diff_stats=include_diff_stats,
-    )
+    def _run() -> str | None:
+        if output_path:
+            history_manager.export_view(
+                output_path=output_path,
+                task_id=task_id,
+                include_discarded=include_discarded,
+                include_diff_stats=include_diff_stats,
+                force=force,
+            )
+            return None
+
+        if task_id is not None and not history_manager.validate_task_id(task_id):
+            return None
+
+        commits = history_manager.fetch_commits(
+            task_id=task_id,
+            include_discarded=include_discarded,
+        )
+        if len(commits) > _MCP_MAX_INLINE_COMMITS:
+            print(
+                f"[提示] 共 {len(commits)} 条提交，超过 MCP 内联阈值（{_MCP_MAX_INLINE_COMMITS} 条），"
+                '为避免占用过多上下文已切换为任务摘要。请传入 task_id 缩小范围，或指定 output_path="REVIEW.md" 落盘查看。\n'
+            )
+            history_manager.list_tasks(
+                task_id=task_id,
+                include_discarded=include_discarded,
+            )
+            return None
+
+        md = history_manager.render_markdown_view(
+            task_id=task_id,
+            include_discarded=include_discarded,
+            include_diff_stats=include_diff_stats,
+        )
+        if len(md) > _MCP_MAX_INLINE_CHARS:
+            print(
+                f"[提示] 视图正文长度（{len(md)} 字符）超过 MCP 内联上限（{_MCP_MAX_INLINE_CHARS} 字符），"
+                '已切换为任务摘要。请传入 task_id 缩小范围，或指定 output_path="REVIEW.md" 落盘查看。\n'
+            )
+            history_manager.list_tasks(
+                task_id=task_id,
+                include_discarded=include_discarded,
+            )
+            return None
+        return md
+
+    return _capture_call(_run)
 
 
 @mcp.tool()
