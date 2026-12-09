@@ -524,7 +524,7 @@ class HistorianTests(unittest.TestCase):
         self.assertIn("classDef discarded", full_md)
 
     def test_markdown_view_escapes_html_fences_and_mermaid_backslash(self) -> None:
-        """回归【15-1】【15-2】【16-1】【16-2】【16-5】：结构防注入、围栏正文不二次转义、Mermaid 无反斜杠"""
+        """回归【15-1】【15-2】【16-1】【16-2】【16-5】【17-3】：结构防注入、围栏正文不二次转义、Mermaid 无反斜杠"""
         history_manager.record_commit(
             commit_sha="1111aaaa1111aaaa",
             agent_id="agent_A",
@@ -580,7 +580,8 @@ class HistorianTests(unittest.TestCase):
         self.assertEqual(outside_md.count("</details>"), 2)
         self.assertEqual(outside_md.count("<summary>"), 2)
         self.assertEqual(outside_md.count("</summary>"), 2)
-        self.assertIn("- 补充说明：", outside_md)
+        self.assertIn("**补充说明：**", outside_md)
+        self.assertNotIn("- 补充说明：", outside_md)
         for line in outside_lines:
             if line.startswith("### "):
                 self.assertNotIn("`", line, f"标题行不应含裸反引号：{line}")
@@ -699,13 +700,13 @@ class HistorianTests(unittest.TestCase):
         self.assertEqual(int(ver[0]), history_manager.HISTORY_SCHEMA_VERSION)
 
     def test_finish_warns_clearly_when_history_recording_fails(self) -> None:
-        """回归【15-4】【16-4】：史官归档抛错时输出「已合并但未归档」，且补录命令安全转义引号与换行"""
+        """回归【15-4】【16-4】【17-1】：史官归档抛错时输出跨 shell 无引号的 --from-git 补录命令，且实跑可无损恢复"""
         self.assertTrue(workspace_manager.spawn("agent_A", ["weapon.py"]))
         (self.repo_dir / ".worktrees" / "agent_A" / "weapon.py").write_text(
             "class Weapon:\n    def fire(self, damage: int = 30) -> str:\n        return 'ok'\n",
             encoding="utf-8",
         )
-        tricky_msg = 'feat: "quoted"\nline2'
+        tricky_msg = 'feat: "quoted"\nline2 with $var and `tick`'
         buf = io.StringIO()
         with mock.patch.object(history_manager, "record_commit", side_effect=RuntimeError("disk full")):
             with contextlib.redirect_stdout(buf):
@@ -713,9 +714,61 @@ class HistorianTests(unittest.TestCase):
         self.assertTrue(ok)
         out = buf.getvalue()
         self.assertIn("已合并但未归档", out)
+
         retry_lines = [line for line in out.splitlines() if "history_manager.py record" in line]
         self.assertEqual(len(retry_lines), 1)
-        self.assertIn(json.dumps(tricky_msg, ensure_ascii=False), retry_lines[0])
+        retry_cmd = retry_lines[0].split("：", 1)[1].strip()
+        # 补录命令不含任何引号或反斜杠，PowerShell 与 POSIX shell 均可直接粘贴
+        self.assertIn("--from-git", retry_cmd)
+        self.assertNotIn('"', retry_cmd)
+        self.assertNotIn("\\", retry_cmd)
+
+        # 直接运行打印出的补录参数，验证可无损还原完整提交说明与改动文件
+        tokens = retry_cmd.split()
+        res = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT_DIR / "history_manager.py"), *tokens[2:]],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rows = history_manager.fetch_commits(task_id="TASK-ERR")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["message"], tricky_msg)
+        self.assertEqual(rows[0]["files"], ["weapon.py"])
+
+    def test_record_cli_message_file_supports_quotes_and_newlines(self) -> None:
+        """回归【17-1】：CLI record --message-file 支持跨 shell 写入含引号与换行的说明"""
+        msg_file = self.repo_dir / "commit_msg.txt"
+        content = 'feat: "alpha"\nline2: $env:PATH & `backtick`'
+        msg_file.write_text(content, encoding="utf-8")
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(SCRIPT_DIR / "history_manager.py"),
+                "record",
+                "eeee5555eeee5555",
+                "agent_F",
+                "--message-file",
+                str(msg_file),
+                "--task",
+                "TASK-FILE",
+                "--files",
+                "weapon.py",
+            ],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rows = history_manager.fetch_commits(task_id="TASK-FILE")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["message"], content)
 
 
 class ConcurrencyTests(unittest.TestCase):

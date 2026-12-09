@@ -439,6 +439,62 @@ def _git_commit_stat(commit_sha: str, repo_root: Path | None = None) -> str:
     return res.stdout.strip()
 
 
+def _git_commit_message(commit_sha: str, repo_root: Path | None = None) -> str:
+    """从 Git 仓库读取指定提交的完整提交说明（供 --from-git 跨 shell 无损补录）"""
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "log", "-1", "--format=%B", commit_sha],
+        cwd=repo_root,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip()
+        raise RuntimeError(f"无法从 Git 读取提交 {commit_sha} 的说明：{detail}")
+    return res.stdout.strip()
+
+
+def _git_commit_files(commit_sha: str, repo_root: Path | None = None) -> list[str]:
+    """从 Git 仓库读取指定提交相对第一父提交改动的文件路径列表"""
+    res = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--pretty=format:",
+            "--name-only",
+            "-m",
+            "--first-parent",
+            "-z",
+            commit_sha,
+        ],
+        cwd=repo_root,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    return [p.strip("\r\n") for p in res.stdout.split("\0") if p.strip("\r\n")]
+
+
+def _read_message_file(file_path: str) -> str:
+    """读取 UTF-8 / GB18030 提交说明文件（供 --message-file 跨 shell 安全补录）"""
+    path = Path(file_path)
+    if not path.is_file():
+        raise ValueError(f"找不到提交说明文件：{file_path}")
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc).replace("\r\n", "\n").replace("\r", "\n").strip()
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"无法解码提交说明文件（已尝试 UTF-8 / GB18030）：{file_path}")
+
+
 def render_mermaid(commits: list[dict[str, Any]]) -> str:
     """将按 Task ID 归组的提交渲染为 Mermaid flowchart 图"""
     groups = _group_by_task(commits)
@@ -601,7 +657,8 @@ def render_markdown_view(
 
             extra_body = "\n".join(msg_lines[1:]).strip()
             if extra_body:
-                lines.append("- 补充说明：")
+                lines.append("")
+                lines.append("**补充说明：**")
                 lines.append("")
                 lines.extend(_render_fenced_block(extra_body, lang="text"))
 
@@ -692,15 +749,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("-o", "--output", dest="output_path", help="输出 Markdown 文件路径（限主仓库内）")
     p_view.add_argument("--force", action="store_true", help="允许覆盖非本工具生成的已有文件")
 
-    p_record = sub.add_parser("record", help="手动登记一条提交（如未合并的平行探索候选方案）")
+    p_record = sub.add_parser("record", help="手动登记或补录一条提交")
     p_record.add_argument("commit_sha", help="提交 SHA")
     p_record.add_argument("agent_id", help="Agent 标识")
-    p_record.add_argument("message", help="提交说明")
+    p_record.add_argument("message", nargs="?", help="提交说明（与 --from-git / --message-file 三选一）")
+    p_record.add_argument("--from-git", action="store_true", help="直接从 Git 提交读取说明与改动文件（跨 shell 免转义）")
+    p_record.add_argument("--message-file", dest="message_file", help="从指定文本文件读取提交说明（跨 shell 免转义）")
     p_record.add_argument("--task", dest="task_id", default=DEFAULT_TASK_ID, help="所属 Task ID")
     p_record.add_argument("--alt", dest="alternative_to", help="指向平行探索对比的提交 SHA")
     p_record.add_argument("--fixes", dest="fixes", help="指向所修复 Bug 的历史提交 SHA")
     p_record.add_argument("--status", choices=VALID_STATUSES, default=None, help="提交状态（不填时新记录默认 merged，更新时保留已有状态）")
-    p_record.add_argument("--files", nargs="*", default=[], help="涉及文件列表")
+    p_record.add_argument("--files", nargs="*", default=[], help="涉及文件列表（--from-git 且未传时自动读取）")
 
     p_mark = sub.add_parser("mark", help="更新提交状态（merged / candidate / discarded）")
     p_mark.add_argument("commit_sha", help="完整或前缀提交 SHA")
@@ -725,14 +784,39 @@ def main() -> int:
                 force=args.force,
             )
             if not args.output_path:
-                print(md)
+                # 仅在交互式终端预览时解码 HTML 实体；管道或重定向写文件时保持完整防注入转义
+                print(html.unescape(md) if sys.stdout.isatty() else md)
             ok = True
         elif args.cmd == "record":
+            sources = sum(
+                bool(x)
+                for x in (
+                    args.message is not None,
+                    args.from_git,
+                    args.message_file is not None,
+                )
+            )
+            if sources == 0:
+                raise ValueError("请提供提交说明，或使用 --from-git / --message-file 指定来源。")
+            if sources > 1:
+                raise ValueError("位置参数 message、--from-git 与 --message-file 只能三选一。")
+
+            files = list(args.files)
+            if args.from_git:
+                repo_root = _get_main_repo_root()
+                resolved_message = _git_commit_message(args.commit_sha, repo_root=repo_root)
+                if not files:
+                    files = _git_commit_files(args.commit_sha, repo_root=repo_root)
+            elif args.message_file is not None:
+                resolved_message = _read_message_file(args.message_file)
+            else:
+                resolved_message = args.message
+
             ok = record_commit(
                 commit_sha=args.commit_sha,
                 agent_id=args.agent_id,
-                message=args.message,
-                files=args.files,
+                message=resolved_message,
+                files=files,
                 task_id=args.task_id,
                 alternative_to=args.alternative_to,
                 fixes=args.fixes,

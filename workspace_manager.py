@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 import random
 import shutil
@@ -703,9 +702,24 @@ def finish(
         except Exception as e:
             print(f"[警告] 变更分析或通知投递失败（不影响已完成的合并）：{e}")
 
-        # 史官归档（在 merge_mutex 保护内使用精确的 after_sha；失败时用 json.dumps 生成可粘贴单行补录命令）
+        # 史官归档（在 merge_mutex 保护内使用精确的 after_sha；失败时给出跨 shell 免转义的 --from-git 补录命令）
         retry_task = (task_id or "").strip() or "unassigned"
-        safe_msg = json.dumps(message, ensure_ascii=False)
+        retry_parts = [
+            "python",
+            "history_manager.py",
+            "record",
+            after_sha,
+            agent_id,
+            "--from-git",
+            "--task",
+            retry_task,
+        ]
+        if alternative_to and alternative_to.strip():
+            retry_parts.extend(["--alt", alternative_to.strip()])
+        if fixes and fixes.strip():
+            retry_parts.extend(["--fixes", fixes.strip()])
+        retry_cmd = " ".join(retry_parts)
+
         try:
             archived = _record_task_history(
                 commit_sha=after_sha,
@@ -719,14 +733,12 @@ def finish(
             if not archived:
                 print(
                     f"[警告] 已合并但未归档：提交 {after_sha[:8]} 的史官元数据归档返回失败。\n"
-                    f"  请手动补录：python history_manager.py record {after_sha} {agent_id} "
-                    f"{safe_msg} --task {retry_task}"
+                    f"  请手动补录：{retry_cmd}"
                 )
         except Exception as e:
             print(
                 f"[警告] 已合并但未归档：提交 {after_sha[:8]} 的史官元数据归档失败（{e}）。\n"
-                f"  请手动补录：python history_manager.py record {after_sha} {agent_id} "
-                f"{safe_msg} --task {retry_task}"
+                f"  请手动补录：{retry_cmd}"
             )
     finally:
         lock_manager.release_merge_mutex(agent_id)
